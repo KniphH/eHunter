@@ -297,21 +297,13 @@ div {
         transition: all 0.3s ease;
         height: v-bind('store.topBarHeight + "px"');
         /*
-         * 视口不够宽时，宁可横向滚动，也别把后面的选项直接截掉——
-         * 被截掉意味着「页面上完全看不出来还有这些设置」。
-         * 滚动条本身隐藏掉，避免在细长条里显得突兀。
+         * 视口不够宽时横向滚动，而不是把后面的选项截掉或挤变形。
+         *
+         * min-width: 0 是关键：flex 子项默认 min-width: auto，
+         * 内容有多宽就撑多宽，overflow-x 会失效——滚动区根本不会出现。
+         * 滚动条外观隐藏，避免在细长条里显得突兀。
          */
-        overflow-x: auto;
-        overflow-y: hidden;
-        scrollbar-width: none;
-        &::-webkit-scrollbar {
-            display: none;
-        }
-        /*
-         * 视口不够宽时，宁可横向滚动，也别把后面的选项直接截掉——
-         * 被截掉意味着「页面上完全看不出来还有这些设置」。
-         * 滚动条本身隐藏掉，避免在细长条里显得突兀。
-         */
+        min-width: 0;
         overflow-x: auto;
         overflow-y: hidden;
         scrollbar-width: none;
@@ -320,6 +312,13 @@ div {
         }
 
         >.item {
+            /*
+             * 不许被压缩。
+             * flex 容器宽度不够时默认会压缩每个子项，文字被挤掉、
+             * 下拉框变形——看起来就是「只显示了一部分」。
+             * 固定住宽度，让溢出的部分交给容器横向滚动。
+             */
+            flex-shrink: 0;
             margin-left: 18px;
             position: relative;
             height: 40px;
