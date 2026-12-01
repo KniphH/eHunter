@@ -1092,7 +1092,16 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
             if (!isInSuperResWindow(index + offset, store.curViewIndex, store.superResLookahead)) {
                 continue
             }
-            superResolutionService.prefetch(neighbor.src, superResPriorityOf(index + offset))
+            /*
+             * 必须把邻居页的本地副本一起传下去。
+             * 超分只读本地位图、不联网，没给 blob 的预取会直接撞 superres_local_only
+             * 然后被静默放过——等于一次都没真正预取过。
+             */
+            superResolutionService.prefetch(
+                neighbor.src,
+                superResPriorityOf(index + offset),
+                neighbor.localBlobSrc || null,
+            )
         }
     }
 

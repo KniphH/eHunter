@@ -298,7 +298,7 @@ import SimpleDialog from './widget/SimpleDialog.vue'
 import SuperResShaderDialog from './dialog/SuperResShaderDialog.vue'
 import { superResolutionService } from '../service/SuperResolutionService'
 import { i18n } from '../store/i18n'
-import { store, storeAction, settingsCategories, quickSettingOptions, settingFieldMap, shortcutActionDefinitions, shortcutKeyCandidates, type ShortcutActionId } from '../store/app'
+import { store, storeAction, settingsCategories, quickSettingOptions, settingFieldMap, shortcutActionDefinitions, shortcutKeyCandidates, pinnedQuickSettingId, type ShortcutActionId } from '../store/app'
 import { getFieldValue, setFieldValue, getDropList, getNumList, getNumSuffix, getDialogFieldIds } from '../store/settingFieldRuntime'
 
 const contentRef = ref<HTMLElement | null>(null)
@@ -348,7 +348,8 @@ watch(() => store.superResEnabled, (enabled) => {
         superResDialogActive.value = true
     }
 })
-const pinnedQuickSettingId = 'readingMode'
+// 置顶项只有阅读模式，定义在 app.ts 里；这里必须用同一个来源，
+// 本地再写一份字面量的话，改了一处另一边就悄悄失去同步
 
 const buildStampText = typeof __BUILD_STAMP__ === 'string' ? __BUILD_STAMP__ : ''
 const versionText = computed(() => pkgJson.version)
@@ -482,12 +483,18 @@ function onContentScroll() {
         return
     }
     const top = contentRef.value.scrollTop
+    /*
+     * 顺序必须和模板里的 DOM 顺序完全一致，否则高亮会错位。
+     * 之前漏了 superRes：滚到「超分」那一屏时，左侧高亮还停在「快捷键」上
+     * （因为循环里没有它的项，最后一个命中的就是 shortcuts）。
+     */
     const mapping = [
         { id: 'general', elem: generalRef.value },
         { id: 'scroll', elem: scrollRef.value },
         { id: 'book', elem: bookRef.value },
         { id: 'quick', elem: quickRef.value },
         { id: 'shortcuts', elem: shortcutsRef.value },
+        { id: 'superRes', elem: superResRef.value },
         { id: 'other', elem: otherRef.value },
     ]
     let active: any = 'general'

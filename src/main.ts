@@ -470,8 +470,6 @@ const toggleEHunterView = (show: boolean): void => {
 
   // 关掉插件：把宿主页面的图片放回去，让它自己继续加载
   restoreHostImageLoading()
-  // 关掉插件：把宿主页面的图片放回去，让它自己继续加载
-  restoreHostImageLoading()
   restoreEHViewportOnClose()
   container.style.top = '-100%'
   scheduleHideContainer(container, EHUNTER_CLOSE_DURATION_MS)

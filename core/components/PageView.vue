@@ -418,6 +418,15 @@ function loadOriginalFromMenu() {
 function onContextMenu(e: MouseEvent) {
     e.preventDefault()
     e.stopPropagation()
+    /*
+     * 触摸设备上，浏览器把「长按」同样报成 contextmenu。
+     * 而 useTouchLongPress 已经在那 500ms 时把页面菜单开出来了，
+     * 这里若再开统计浮层，用户看到的就是菜单一闪就被浮层顶掉。
+     * 触屏只吞掉原生菜单，入口交给长按。
+     */
+    if (!isDesktopPointer.value) {
+        return
+    }
     if (menuOpen.value) {
         closeMenu()
     }

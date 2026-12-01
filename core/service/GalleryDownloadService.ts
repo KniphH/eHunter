@@ -2,6 +2,7 @@ import * as fflate from 'fflate'
 import type { AlbumService } from './AlbumService'
 import { i18n } from '../store/i18n'
 import { getImageRetryStages } from './imageRetryPolicy'
+import { buildImageHeaders } from './ImageFetchService'
 import { isTestEnvironment } from '../utils/runtimeEnv'
 
 declare const __EHUNTER_VERSION__: string | undefined
@@ -139,17 +140,14 @@ function isDevRuntimeForDownload(): boolean {
 }
 
 /**
- * Pixiv's CDN (i.pximg.net) rejects requests that carry no pixiv.net Referer.
+ * 下载通道要带的请求头。
  *
- * The browser attaches one automatically for `<img>` tags, which is why
- * reading works, but `GM_xmlhttpRequest` sends none - so downloads have to
- * set it explicitly or every image 403s.
+ * 必须复用阅读链路的 buildImageHeaders，而不是各写一份：
+ * 之前这里只认 pixiv，于是 nhentai / wnacg 的图床（会校验来源）
+ * 在批量下载时逐页 403 —— 阅读正常、下载全失败，看着像两个不相干的问题。
  */
 function buildDownloadHeaders(url: string): Record<string, string> | undefined {
-    if (/pixiv|pximg/i.test(url)) {
-        return { Referer: 'https://www.pixiv.net/' }
-    }
-    return undefined
+    return buildImageHeaders(url)
 }
 
 async function fetchBlobByGMXhr(url: string, timeoutMs = 30000): Promise<Blob> {

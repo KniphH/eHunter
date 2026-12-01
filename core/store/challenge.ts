@@ -355,11 +355,6 @@ export async function notifyCloudflareChallenge(url: string): Promise<boolean> {
     } catch {
         // 忽略
     }
-    try {
-        window.sessionStorage.setItem(COOLDOWN_KEY, String(now))
-    } catch {
-        // 忽略
-    }
 
     /*
      * 这里**不做**前置探测。

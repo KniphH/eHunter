@@ -116,13 +116,17 @@ const MAX_SUPERRES_INPUT_PIXELS = 5_000_000
 
 
 /**
- * 失败后多久重试：**立刻**。
+ * 失败后多久允许重试。
  *
- * 用 0 而不是同步递归，是为了让出一次事件循环——
- * 同步重试会形成「失败 → 立刻重试 → 失败」的死循环，直接把页面卡死。
- * setTimeout(..., 0) 在浏览器的表现就是「马上，但先让别的事跑完」。
+ * 这个值同时用在两处：resolve 入口的冷却判断、scheduleRetry 的延时。
+ * 必须两边一致，否则会出现「排了重试但入口一律挡回」或者
+ * 「入口放行但没人排进来」两种哑火。
+ *
+ * **不能是 0。** 0 会让瞬时错误（编码失败、context lost）变成
+ * 「失败 → 立刻重试 → 又失败」的不间断忙循环，把 CPU 烧满；
+ * 250ms 的主观感受仍然是「立刻」，但给了驱动和解码器恢复的余地。
  */
-const FAILED_RETRY_MS = 0
+const RETRY_DELAY_MS = 250
 
 /**
  * 同时渲染几页。
@@ -932,8 +936,8 @@ class SuperResolutionService {
     /**
      * 永久失败：重试一万次也是同样结果的页（输入过大、着色器编译失败等）。
      *
-     * 和 failed 分开是必要的：failed 配合 FAILED_RETRY_MS 做「冷却后重试」，
-     * 而 FAILED_RETRY_MS 现在是 0（等于没有冷却），所以只靠 failed 的话
+     * 和 failed 分开是必要的：failed 配合 RETRY_DELAY_MS 做「冷却后重试」，
+     * 冷却窗口只有 250ms，本来就拦不住任何持续性错误，所以只靠 failed 的话
      * 每次 resolve 都会重新跑一遍——`superres_input_too_large_0x0` 这种
      * 已经确定超不了的页会被反复重试，白烧 CPU，日志和统计里也一直刷失败。
      */
@@ -969,6 +973,25 @@ class SuperResolutionService {
     private retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
     /** 每个地址连续失败了几次，用于退避与上限 */
     private retryAttempts = new Map<string, number>()
+    /**
+     * 每个地址最近一次拿到的本地副本地址，专门喂给重试与预取。
+     *
+     * render() 已经不联网了：没有 `<img>` 元素、也没有 localBlobSrc 时只会
+     * 抛 `superres_local_only`。而重试和预取都发生在「原调用栈之外」，
+     * 拿不到当初那两个参数——不记住的话它们 100% 打空，整条重试链路是死的。
+     *
+     * 只存字符串（blob: 地址），不存 `<img>` 元素：元素会被 Vue 卸载，
+     * 长期持有引用等于把整棵 DOM 钉在内存里。
+     */
+    private localBlobByUrl = new Map<string, string>()
+    /**
+     * 配置代次。换算法 / 换编码 / 清缓存时 +1。
+     *
+     * 用于丢弃「旧配置下仍在飞」的渲染结果：clearCache 之后如果不管，
+     * 旧 shader 算出来的图会被当成新结果 store 进新缓存，
+     * 表现就是「换了算法，画面还是老样子」。
+     */
+    private generation = 0
 
     getShaderFiles(): SuperResShaderFile[] {
         return readShaderFiles()
@@ -1017,6 +1040,17 @@ class SuperResolutionService {
         if (!sourceUrl) {
             return sourceUrl
         }
+        // 记住这一页的本地副本：重试 / 预取都在原调用栈之外，靠它才能重新读到像素
+        if (localBlobUrl) {
+            // 简单封顶：整本漫画也就几百页，超过就丢最早的，避免长会话无限长
+            if (this.localBlobByUrl.size > 400 && !this.localBlobByUrl.has(sourceUrl)) {
+                const oldest = this.localBlobByUrl.keys().next()
+                if (!oldest.done) {
+                    this.localBlobByUrl.delete(oldest.value)
+                }
+            }
+            this.localBlobByUrl.set(sourceUrl, localBlobUrl)
+        }
         /*
          * 环境不支持（没有 WebGL2 / 没有浮点色彩缓冲）时直接返回原图。
          * 这个判断之前只写在 isSupported() 里而没有任何调用点，
@@ -1043,7 +1077,7 @@ class SuperResolutionService {
             return sourceUrl
         }
         const failedAt = this.failed.get(sourceUrl)
-        if (failedAt !== undefined && Date.now() - failedAt < FAILED_RETRY_MS) {
+        if (failedAt !== undefined && Date.now() - failedAt < RETRY_DELAY_MS) {
             return sourceUrl
         }
         const inflight = this.pending.get(sourceUrl)
@@ -1053,8 +1087,16 @@ class SuperResolutionService {
         // 只在**真的要开算**时记一次未命中。放在前面会把「同一个失败地址被反复调用」
         // 也算进去，命中率被拉成 0%，看着像缓存没用上
         this.missCount++
+        const generationAtStart = this.generation
         const task = this.enqueue(sourceUrl, priority, (workerId) => this.render(sourceUrl, workerId, imageElement, localBlobUrl))
             .then((result) => {
+                // 期间换过算法 / 换过编码 / 清过缓存：这张图是旧配置的产物，丢掉
+                if (this.generation !== generationAtStart) {
+                    if (result) {
+                        URL.revokeObjectURL(result.url)
+                    }
+                    return sourceUrl
+                }
                 if (!result) {
                     this.failed.set(sourceUrl, Date.now())
                     this.lastFailure = 'render returned null'
@@ -1062,8 +1104,6 @@ class SuperResolutionService {
                     return sourceUrl
                 }
                 this.store(sourceUrl, result, priority)
-                // 成功一次就把历史失败清掉，避免浮层一直挂着一个早已解决的错误
-                this.lastFailure = ''
                 // 成功一次就把历史失败清掉，避免浮层一直挂着一个早已解决的错误
                 this.lastFailure = ''
                 this.retryAttempts.delete(sourceUrl)
@@ -1081,6 +1121,11 @@ class SuperResolutionService {
                     // 本地还没有可读的位图：不记失败、不重试，等这页真正加载完再说
                     return sourceUrl
                 }
+                // 旧配置下的失败不能记账：换算法后那条错误大概率已经不成立，
+                // 记进永久名单会让新配置也永远跳过这页
+                if (this.generation !== generationAtStart) {
+                    return sourceUrl
+                }
                 this.failed.set(sourceUrl, Date.now())
                 const reason = String(error && (error as Error).message || error)
                 this.lastFailure = reason
@@ -1088,7 +1133,7 @@ class SuperResolutionService {
                 /*
                  * 着色器编译/链接失败、环境不支持这类问题是**配置或硬件**层面的，
                  * 立刻重试一亿次也还是同样的错。这类不排重试（用户换文件后会 clearCache 重新开始）。
-                 * 其余失败（下载中断、context lost、编码失败）都是瞬时的，立刻重试。
+                 * 其余失败（编码失败、context lost）都是瞬时的，隔 RETRY_DELAY_MS 重试。
                  */
                 /*
                  * 「本地副本还没就绪」单独处理：既不重试、也不记永久。
@@ -1117,13 +1162,19 @@ class SuperResolutionService {
         return task
     }
 
-    /** 预取：结果只进缓存，不关心返回值。priority 同 resolve */
-    prefetch(sourceUrl: string, priority: number = DEFAULT_RENDER_PRIORITY): void {
+    /**
+     * 预取：结果只进缓存，不关心返回值。priority 同 resolve。
+     *
+     * `localBlobUrl` 必须由调用方给：render 不联网，没有本地位图就只会
+     * 抛 `superres_local_only`。之前这里只传 URL，预取 100% 空转
+     * （状态浮层上那个「未命中 118 (0%)」就是它）。
+     */
+    prefetch(sourceUrl: string, priority: number = DEFAULT_RENDER_PRIORITY, localBlobUrl?: string | null): void {
         if (!sourceUrl || this.resultCache.has(sourceUrl) || this.failed.has(sourceUrl)
             || this.permanentFailures.has(sourceUrl)) {
             return
         }
-        void this.resolve(sourceUrl, priority)
+        void this.resolve(sourceUrl, priority, null, localBlobUrl ?? this.localBlobByUrl.get(sourceUrl) ?? null)
     }
 
     /**
@@ -1174,6 +1225,8 @@ class SuperResolutionService {
      *   跟 shader program / 纹理完全无关，没必要把整个渲染器拆了重建。
      */
     clearCache(keepSlot = false): void {
+        // 先把代次推上去：此刻仍在飞的渲染回来时会被 .then/.catch 判定为过期而丢弃
+        this.generation++
         const urls = [...this.resultCache.values()].map((entry) => entry.result.url)
         this.resultCache.clear()
         this.cachePriority.clear()
@@ -1258,9 +1311,12 @@ class SuperResolutionService {
      * 之前失败只是往 failed 里记个时间戳就结束了——而 resolve 只在图片加载完成时被调用一次，
      * 那页之后永远没人再来问，于是永远停在原图，看起来就是「失败后直接跳过」。
      *
-     * 现在：**失败就立刻重试，一直重试**，不设次数上限、不做退避。
-     * 一页漫画在屏幕上只停留几秒，任何延时都等于放弃。
+     * 现在：失败就重试，不设次数上限、不刻意退避（只隔 RETRY_DELAY_MS 让出线程）。
+     * 一页漫画在屏幕上只停留几秒，长延时都等于放弃。
      * 真要停下，由用户翻走 / 换作品（clearCache）来结束。
+     *
+     * 重试必须带上记住的 localBlobSrc：render 不联网，空手重试只会拿到
+     * `superres_local_only` 然后被静默吞掉，整条重试链路等于没接上。
      */
     private scheduleRetry(sourceUrl: string, priority: number): void {
         // 环境不支持属于永久性失败，重试多少次都不会好，只会白建 canvas
@@ -1269,19 +1325,19 @@ class SuperResolutionService {
         }
         const attempt = (this.retryAttempts.get(sourceUrl) || 0) + 1
         this.retryAttempts.set(sourceUrl, attempt)
-        const delay = FAILED_RETRY_MS
         this.clearRetry(sourceUrl)
         const timer = setTimeout(() => {
             this.retryTimers.delete(sourceUrl)
             // 清掉失败记录，否则 resolve 会在开头就被挡回来
             this.failed.delete(sourceUrl)
-            void this.resolve(sourceUrl, priority).then((url) => {
-                if (url && url !== sourceUrl) {
-                    this.retryAttempts.delete(sourceUrl)
-                    this.resultListener?.(sourceUrl, url)
-                }
-            })
-        }, delay)
+            void this.resolve(sourceUrl, priority, null, this.localBlobByUrl.get(sourceUrl) ?? null)
+                .then((url) => {
+                    if (url && url !== sourceUrl) {
+                        this.retryAttempts.delete(sourceUrl)
+                        this.resultListener?.(sourceUrl, url)
+                    }
+                })
+        }, RETRY_DELAY_MS)
         this.retryTimers.set(sourceUrl, timer)
         Logger.logText('SUPERRES', `retry #${attempt}: ${sourceUrl}`)
     }
@@ -1585,18 +1641,6 @@ class SuperResolutionService {
              *      （同一张图会同时存在「显示用的」和「超分用的」两份流量）。
              * 两种情况都直接跳过，保持原图。
              */
-            /*
-             * 把原因打出来，否则「不超分」是个黑盒：
-             * 到底是没传元素、图没加载完，还是读不出像素，完全看不出来。
-             */
-            Logger.logText(
-                'SUPERRES',
-                `skip local_only: ${sourceUrl}`
-                + ` img=${imageElement ? 'yes' : 'no'}`
-                + ` complete=${imageElement ? imageElement.complete : '-'}`
-                + ` natural=${imageElement ? `${imageElement.naturalWidth}x${imageElement.naturalHeight}` : '-'}`
-                + ` src=${imageElement ? (imageElement.currentSrc || '').slice(0, 40) : '-'}`,
-            )
             /*
              * 把原因打出来，否则「不超分」是个黑盒：
              * 到底是没传元素、图没加载完，还是读不出像素，完全看不出来。
