@@ -47,52 +47,24 @@ export function isDocumentScrollActive(): boolean {
     return documentScrollActive.value
 }
 
-/** 返回是否真的启用（非触屏设备返回 false，调用方按原逻辑处理 body.overflow） */
+/**
+ * 返回是否真的启用（非触屏设备返回 false，调用方按原逻辑处理 body.overflow）
+ *
+ * **已停用，恒返回 false。**
+ *
+ * 这个模式的初衷是让手机的地址栏能收起：把阅读器放回文档流，
+ * 让手势滚动作用于根滚动器。但原版的当前页判定全部建立在
+ * 「内部滚动容器」这套坐标上（offsetTop 与 scrollTop 同一坐标系），
+ * 改用文档滚动后容器 scrollTop 恒为 0，页码判定彻底失效
+ * （手机上页码永远停在进入时那一页、后续页也不加载）。
+ *
+ * 用户在手机上已改用全屏模式来获得沉浸感，地址栏是否收起不再是问题，
+ * 不值得为它牺牲页码。
+ */
 export function enableDocumentScroll(): boolean {
-    if (documentScrollActive.value) {
-        return true
-    }
-    if (!isCoarsePointer()) {
-        return false
-    }
-    documentScrollActive.value = true
-    savedScrollY = window.scrollY
-
-    const html = document.documentElement
-    const body = document.body
-    saved = [
-        { element: html, overflow: html.style.overflow, height: html.style.height },
-        { element: body, overflow: body.style.overflow, height: body.style.height },
-    ]
-    // 根节点不能再有 overflow:hidden / 固定高度，否则根滚动器又被降级
-    html.style.overflow = ''
-    html.style.height = ''
-    body.style.overflow = ''
-    body.style.height = ''
-
-    document.documentElement.classList.add(DOC_SCROLL_CLASS)
-
-    /*
-     * 容器是绝对定位（钉在文档顶部，见 _doc-scroll.scss），本身不撑开 body。
-     * 必须把 body 的最小高度同步成阅读器高度，否则根滚动器没有可滚空间，
-     * 地址栏照样收不起来、也滚不到最后几页。
-     *
-     * 用 ResizeObserver 而不是只设一次：图片陆续加载、切换排版都会改变高度。
-     */
-    savedBodyMinHeight = body.style.minHeight
-    syncBodyHeight()
-    if (typeof ResizeObserver === 'function') {
-        heightObserver = new ResizeObserver(syncBodyHeight)
-        const app = document.getElementById('ehunter-app')
-        if (app) {
-            heightObserver.observe(app)
-        }
-    }
-
-    // 打开时从顶部开始，避免继承宿主页面的滚动位置
-    window.scrollTo(0, 0)
-    return true
+    return false
 }
+
 
 /** 让 body 至少和阅读器一样高，根滚动器才有可滚内容 */
 function syncBodyHeight(): void {

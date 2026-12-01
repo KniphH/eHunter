@@ -83,36 +83,20 @@ watch(scrollPosition, position => {
          *
          * getBoundingClientRect 给的是屏幕坐标，和容器结构无关，手机和桌面都成立。
          */
-        const centerY = window.innerHeight / 2
-        let volIndex = -1
-        for (let i = 0; i < cons.length; i++) {
-            const rect = cons[i].getBoundingClientRect()
-            if (rect.height <= 0) {
-                continue
-            }
-            if (rect.top <= centerY && rect.bottom >= centerY) {
-                volIndex = i
-                break
-            }
-        }
-        if (volIndex === -1) {
-            // 中心正好落在页间间隙里：取离中心最近的一页
-            let bestDist = Infinity
-            for (let i = 0; i < cons.length; i++) {
-                const rect = cons[i].getBoundingClientRect()
-                if (rect.height <= 0) {
-                    continue
-                }
-                const dist = Math.abs((rect.top + rect.bottom) / 2 - centerY)
-                if (dist < bestDist) {
-                    bestDist = dist
-                    volIndex = i
-                }
-            }
-        }
-        if (volIndex === -1) {
-            volIndex = 0
-        }
+        /*
+         * 与上游原版保持一致：页顶部越过视口底部就算当前页。
+         *
+         * 之前几轮把这里改成过「屏幕中心」判定，也试过 getBoundingClientRect，
+         * 但都绕开了真正的问题——上游这套 offsetTop + scrollTop 的算法
+         * 在「内部滚动容器」下是自洽的，之所以在手机上失效，
+         * 是因为移动端把滚动交给了文档（见 src/mobileRootScroll.ts）。
+         * 那部分已停用，这里恢复原公式即可。
+         */
+        const _cons = cons.concat().reverse()
+        const result = cons.indexOf(
+            _cons.find((item: HTMLElement) => item.offsetTop <= scrollPosition.value + window.innerHeight)
+        )
+        const volIndex = result === -1 ? cons.length - 1 : result
         index = renderedPageIndexList.value[volIndex] ?? 0
     } else {
         index = renderedPageIndexList.value[0] ?? 0
@@ -143,73 +127,11 @@ async function scrollToCurIndex() {
     scrollView.value.scrollTo(offset, animationTime)
 }
 
-/*
- * 手机端兜底：直接在页面层按屏幕坐标更新当前页。
- *
- * 电脑上 onScrollStopped 很灵敏，手机上却一次都不触发：实际滚动发生在文档层，
- * 容器 scrollTop 恒为 0，轮询永远判断不出「滚动停止」，回调不发，
- * curViewIndex 就一直停在进入时那一页，页码和后续加载都跟着冻住。
- *
- * 与其继续追那条链，不如在这里另起一条：
- * 监听根滚动，看哪一页盖住了屏幕中心，就把 curViewIndex 设成它。
- * 只在文档滚动模式下启用，内部滚动仍交给原有逻辑，避免两套互相打架。
- */
-let rectSyncTimer = 0
-
-function syncCurIndexByRect(): void {
-    if (!documentScroll.value) {
-        return
-    }
-    const containers = pageContainers.value as HTMLElement[] | null
-    const indexes = renderedPageIndexList.value
-    if (!containers || containers.length === 0 || !indexes || indexes.length === 0) {
-        return
-    }
-    const centerY = window.innerHeight / 2
-    for (let i = 0; i < containers.length; i++) {
-        const element = containers[i]
-        if (!element) {
-            continue
-        }
-        const rect = element.getBoundingClientRect()
-        if (rect.height <= 0) {
-            continue
-        }
-        if (rect.top <= centerY && rect.bottom >= centerY) {
-            const pageIndex = indexes[i]
-            if (pageIndex !== undefined && pageIndex !== store.curViewIndex) {
-                storeAction.setCurViewIndex(pageIndex, 'scroll_rect')
-            }
-            return
-        }
-    }
-}
-
-function onRootScroll(): void {
-    if (rectSyncTimer) {
-        return
-    }
-    // 80ms 节流：滚动事件很密，但页码不需要逐帧更新
-    rectSyncTimer = window.setTimeout(() => {
-        rectSyncTimer = 0
-    }, 80)
-    syncCurIndexByRect()
-}
-
 onMounted(() => {
     resetVolumesAroundCurrent()
-    window.addEventListener('scroll', onRootScroll, { passive: true })
     setTimeout(() => {
         scrollToCurIndex()
     }, 200)
-})
-
-onUnmounted(() => {
-    window.removeEventListener('scroll', onRootScroll)
-    if (rectSyncTimer) {
-        window.clearTimeout(rectSyncTimer)
-        rectSyncTimer = 0
-    }
 })
 
 // return a indexes array. the index is index of page, determining the show of pages.
