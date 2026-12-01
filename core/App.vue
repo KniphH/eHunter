@@ -67,25 +67,17 @@
 
 <script setup lang="ts">
 /// <reference types="vite-svg-loader" />
-import { store, settingConf, storeAction, init } from './store/app'
-import { lang } from './store/i18n'
-import CircleIconButton from './components/widget/CircleIconButton.vue'
-import DropOption from './components/widget/DropOption.vue'
-import FlatButton from './components/widget/FlatButton.vue'
-import Pagination from './components/widget/Pagination.vue'
-import NumDropOption from './components/widget/NumDropOption.vue'
-import SimpleSwitch from './components/widget/SimpleSwitch.vue'
-import TopBar from './components/TopBar.vue'
-import ThumbScrollView from './components/ThumbScrollView.vue'
-import LoadingView from './components/LoadingView.vue'
-import AwesomeScrollView from './components/widget/AwesomeScrollView.vue'
-import AlbumScrollView from './components/AlbumScrollView.vue'
-import AlbumBookView from './components/AlbumBookView.vue'
+/*
+ * 只保留模板真正用到的组件。
+ * 这里原先还 import 着十来个只在**注释掉**的调试模板里出现的组件
+ * （TopBar / AlbumScrollView / PageView / 各种 widget 等），
+ * 它们不会被渲染，但 import 语句是真的，会把模块图一起拉进产物。
+ */
+import { init } from './store/app'
 import ReaderView from './components/ReaderView.vue'
 import StatusNotificationStack from './components/status/StatusNotificationStack.vue'
 import StatsOverlay from './components/StatsOverlay.vue'
 import CloudflareChallenge from './components/CloudflareChallenge.vue'
-import PageView from './components/PageView.vue'
 import { inject, onMounted, ref } from 'vue'
 import { NameAlbumService } from './service/AlbumService'
 import type { AlbumService } from './service/AlbumService'
@@ -129,19 +121,6 @@ onMounted(() => {
     box-sizing: border-box !important;
     display: flex !important;
     height: 100% !important;
-
-    /*
-     * 容器内部：把宿主可能用全局选择器打进来的几个属性也钉住。
-     * 不整体用 all: unset——那会把插件自己所有组件的样式一起废掉，
-     * 只重置这几个跨站点最容易出问题的继承/盒模型属性。
-     */
-    box-sizing: border-box;
-
-    *,
-    *::before,
-    *::after {
-        box-sizing: border-box;
-    }
 
     /*
      * 容器内部：把宿主可能用全局选择器打进来的几个属性也钉住。
