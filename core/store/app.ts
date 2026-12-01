@@ -1505,7 +1505,19 @@ export const storeAction = {
     },
     setImgPageInfoSrc: (index: number, val: string) => {
         if (index < store.imgPageInfos.length) {
-            store.imgPageInfos[index].src = val
+            const info = store.imgPageInfos[index]
+            /*
+             * 换源 / 刷新 / 切原图时必须丢掉本地副本。
+             *
+             * PageView 的 src 优先级是 displaySrc || localBlobSrc || src，
+             * 旧 blob 会一直压住新地址：画面还是旧图、新地址一次都不会被请求，
+             * 而且 load 事件不会触发（src 属性根本没变），状态却显示「已加载」。
+             * 用户看到的就是「点了刷新没反应」。
+             */
+            if (info.src !== val && info.localBlobSrc) {
+                info.localBlobSrc = ''
+            }
+            info.src = val
         }
     },
     setImgPageInfoPreciseHeightOfWidth: (index: number, val: number) => {

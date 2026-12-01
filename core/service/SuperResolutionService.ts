@@ -815,7 +815,7 @@ function normalizeShaderFiles(raw: any): SuperResShaderFile[] {
  * 这两类立刻无限重试只会把 CPU 打满，画面不会变好。
  */
 function isPermanentRenderError(message: string): boolean {
-    return /shader compile failed|createShader failed|createProgram failed|program link failed|no_webgl2|no_color_buffer_float|no_shader_selected|image_too_large|exceeds max texture size|superres_input_too_large|canvas_too_small|texture_alloc_failed|empty_output|superres_fetch_timeout|superres_local_unreadable|superres_tainted/i.test(message)
+    return /shader compile failed|createShader failed|createProgram failed|program link failed|no_webgl2|no_color_buffer_float|no_shader_selected|image_too_large|exceeds max texture size|superres_input_too_large|canvas_too_small|texture_alloc_failed|empty_output|superres_fetch_timeout/i.test(message)
 }
 
 /** 只取启用的文件（执行链用） */
@@ -1090,8 +1090,20 @@ class SuperResolutionService {
                  * 立刻重试一亿次也还是同样的错。这类不排重试（用户换文件后会 clearCache 重新开始）。
                  * 其余失败（下载中断、context lost、编码失败）都是瞬时的，立刻重试。
                  */
+                /*
+                 * 「本地副本还没就绪」单独处理：既不重试、也不记永久。
+                 *
+                 * 首屏那几页的 ensureLocalBlobSrc 是异步的，loaded 触发超分时
+                 * blob 往往还没到位，读到的是跨域 <img>，必然 local_unreadable。
+                 * 如果按永久失败记账，等 1~3 秒后 blob 到了、<img> 重建、
+                 * loaded 再次触发时会被永久名单挡回去——本场会话内这几页
+                 * 永远不超分。正确做法是静默放过，等下一次 loaded 自然重来。
+                 */
+                if (/superres_local_unreadable|superres_tainted/i.test(reason)) {
+                    return sourceUrl
+                }
                 if (isPermanentRenderError(reason)) {
-                    // 永久失败：记账，之后 resolve 直接跳过
+                    // 其余永久失败：记账，之后 resolve 直接跳过
                     this.permanentFailures.add(sourceUrl)
                 } else {
                     this.scheduleRetry(sourceUrl, priority)
