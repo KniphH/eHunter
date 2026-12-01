@@ -209,7 +209,19 @@ async function resolveImageBlob(
                     src: imgInfo.src,
                 })
                 const beginAt = Date.now()
-                const blob = await fetchBlobByGMXhr(imgInfo.src, 30000)
+                /*
+                 * blob:/data: 只能用 fetch 读。
+                 *
+                 * JM（解密还原后的图）和「打开本地文件夹」的 getImgSrc 返回的都是
+                 * blob: 地址，而 GM_xmlhttpRequest 根本不支持这种协议 ——
+                 * 每一页都会 reject，走完所有 stage 之后整本失败。
+                 * 阅读链路的 ImageFetchService 早就为这个协议单独开了 fetch 分支，
+                 * 下载链路一直漏着，表现就是「能看不能下」。
+                 */
+                const local = imgInfo.src.startsWith('blob:') || imgInfo.src.startsWith('data:')
+                const blob = local
+                    ? await (await fetch(imgInfo.src)).blob()
+                    : await fetchBlobByGMXhr(imgInfo.src, 30000)
                 const elapsed = Date.now() - beginAt
                 console.log('[GalleryDownloadService] image load done', {
                     pageIndex,

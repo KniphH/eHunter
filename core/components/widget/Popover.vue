@@ -75,6 +75,21 @@ function adjustToViewport() {
 }
 
 function handleOuterClick(e: Event) {
+    /*
+     * 判断"点在内部"必须走 composedPath，不能只看 e.target。
+     *
+     * 整个 UI 挂在 Shadow DOM 里（src/main.ts 的 attachShadow）。事件跨出 shadow
+     * 边界时，外层监听看到的 e.target 会被**重定向成宿主元素**，
+     * `popoverRef.contains(宿主)` 永远是 false —— 于是点 popover 内部的任何东西
+     * 都被判成"点了外面"，下拉立刻 emit('close')。
+     *
+     * 最直接的受害者是 PopSlider 的数字输入框：点一下就被卸载，数字永远输不进去。
+     * composedPath() 会给出未重定向的原始路径，里面能找到 popover 本身。
+     */
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : []
+    if (popoverRef.value && path.indexOf(popoverRef.value) >= 0) {
+        return
+    }
     if (popoverRef.value && e.target instanceof Node && popoverRef.value.contains(e.target)) {
         return
     }
@@ -85,7 +100,7 @@ function handleOuterClick(e: Event) {
 let timer: number | undefined
 
 function stopOuterClickWatch(): void {
-    document.removeEventListener('click', handleOuterClick, true)
+    document.removeEventListener('click', handleOuterClick, false)
     if (timer) {
         clearTimeout(timer)
         timer = undefined
@@ -93,10 +108,7 @@ function stopOuterClickWatch(): void {
 }
 
 // 菜单开着时切卷 / 换阅读模式会卸载组件，此时 watch 的 oldVal 不会触发，
-// document 上的捕获监听会连着已卸载的实例一起残留，后续每次点击都白跑一遍。
-onBeforeUnmount(stopOuterClickWatch)
-
-// user a timer, avoiding call 'close' when 'open'
+// document 上的监听会连着已卸载的实例一起残留，后续每次点击都白跑一遍。
 onBeforeUnmount(stopOuterClickWatch)
 
 watch(() => props.active, async (newVal, oldVal) => {
@@ -106,7 +118,16 @@ watch(() => props.active, async (newVal, oldVal) => {
         await nextTick()
         adjustToViewport()
         timer = window.setTimeout(() => {
-            document.addEventListener('click', handleOuterClick, true);
+            /*
+             * 用冒泡阶段（false）而不是捕获阶段（true）。
+             *
+             * 捕获阶段的监听先于触发按钮自己的 @click 执行，于是"再点一次按钮想收起来"
+             * 会变成：捕获里 emit close（active=false）→ 事件继续到按钮 → onSelect 取反
+             * → active 又变回 true。Vue 批量更新后 newVal === oldVal，watch 不触发，
+             * 结果就是第二下点击毫无反应，只能点别处才能关。
+             * 冒泡阶段让按钮先处理自己，document 再兜底关掉"点在别处"的情况。
+             */
+            document.addEventListener('click', handleOuterClick, false);
         }, 100);
     }
     if (oldVal) {

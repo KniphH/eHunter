@@ -289,7 +289,7 @@ import { getMountPoint } from '../store/shadow'
 /** teleport 目标必须是元素：选择器穿透不了 shadow 边界 */
 const teleportTarget = computed(() => getMountPoint() || document.body)
 
-import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
+import { computed, ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import pkgJson from '../../package.json'
 import DropOption from './widget/DropOption.vue'
 import NumDropOption from './widget/NumDropOption.vue'
@@ -482,7 +482,15 @@ function onContentScroll() {
     if (!contentRef.value) {
         return
     }
-    const top = contentRef.value.scrollTop
+    /*
+     * 判活必须用同一套坐标。
+     *
+     * offsetTop 相对 offsetParent（.ehunter-panel，它有 position: relative），
+     * 里面含了 panel-header 的高度和内容区 padding；而 scrollTop 相对内容盒。
+     * 拿 top + 20 去比 offsetTop，阈值整体偏了一个标题栏（约 66px），
+     * 高亮切换点比真实位置晚，视觉上就是"高亮和当前分组对不上"。
+     * 改成两者都换算到视口坐标再比。
+     */
     /*
      * 顺序必须和模板里的 DOM 顺序完全一致，否则高亮会错位。
      * 之前漏了 superRes：滚到「超分」那一屏时，左侧高亮还停在「快捷键」上
@@ -497,9 +505,14 @@ function onContentScroll() {
         { id: 'superRes', elem: superResRef.value },
         { id: 'other', elem: otherRef.value },
     ]
+    const containerTop = contentRef.value.getBoundingClientRect().top
     let active: any = 'general'
     for (const item of mapping) {
-        if (item.elem && top + 20 >= item.elem.offsetTop) {
+        if (!item.elem) {
+            continue
+        }
+        const offset = item.elem.getBoundingClientRect().top - containerTop
+        if (offset <= 20) {
             active = item.id
         }
     }
@@ -659,11 +672,35 @@ function addShortcutBinding(actionId: ShortcutActionId, key: string) {
     openedShortcutDropdown.value = ''
 }
 
-onMounted(() => {
-    onContentScroll()
-    if (contentRef.value) {
-        contentRef.value.addEventListener('dragover', handleContentDragOver)
+/*
+ * 弹窗被 v-if 包着，onMounted 那一轮 contentRef 还是 null。
+ *
+ * 原来的写法是 onMounted 里直接 addEventListener，于是这个监听**一次都没挂上**
+ * （onMounted 只跑一次，之后打开弹窗也不会补挂）：handleContentDragOver 里的
+ * preventDefault 从不生效，onUnmounted 也在移除一个不存在的监听。
+ * 现在跟着开关走，打开时重新绑定。
+ */
+function bindContentListeners(): void {
+    const el = contentRef.value
+    if (!el) {
+        return
     }
+    el.removeEventListener('dragover', handleContentDragOver)
+    el.addEventListener('dragover', handleContentDragOver)
+    onContentScroll()
+}
+
+watch(() => store.showMoreSettingsDialog, async (open) => {
+    if (!open) {
+        return
+    }
+    await nextTick()
+    bindContentListeners()
+})
+
+onMounted(() => {
+    // 以「打开状态」初次挂载时也要绑一次
+    bindContentListeners()
 })
 
 onUnmounted(() => {

@@ -212,14 +212,36 @@ const hoverTop = ref(false)
 const hoverBottom = ref(false)
 const hoverThumb = ref(false)
 
+/**
+ * 顶栏热区高度。
+ *
+ * **不能写死。** TopBar 已经改成 flex-wrap + height:auto：
+ * 窄屏（手机竖屏、竖放的副屏、小窗口）下 7 个选项会折成 3~7 行，
+ * 实测可达 200~300px。写死 96 的后果是：鼠标移到第 2 行以后就判定
+ * "离开顶边"，整条顶栏立刻 opacity:0 + pointer-events:none，
+ * 既看不见也点不到，下拉面板（必然落在 96px 以下）一移进去就整块消失。
+ * 桌面上表现为「无端只能看到一部分」，手机上因为走 touchImmersive 反而正常。
+ *
+ * 所以这里按顶栏真实高度算，并用 ResizeObserver 跟随换行变化。
+ */
+let topHotZonePx = 96
+let topBarObserver: ResizeObserver | null = null
+
+function measureTopHotZone(): void {
+    const layer = document.querySelector('.top-bar-layer') as HTMLElement | null
+    const height = layer ? layer.getBoundingClientRect().height : 0
+    // 顶栏没渲染时也要能从顶边唤出，保底 96
+    topHotZonePx = Math.max(96, Math.round(height) + 12)
+}
+
 function handlePointerMove(e: PointerEvent): void {
     if (!pointerMode.value) {
         return
     }
     const w = window.innerWidth
     const h = window.innerHeight
-    // 顶栏热区：整个顶边；右下热区：全屏按钮 + 页码那块
-    hoverTop.value = e.clientY <= 96
+    // 顶栏热区：按顶栏实测高度（会换行），不是固定的一条边
+    hoverTop.value = e.clientY <= topHotZonePx
     hoverBottom.value = e.clientX >= w - 220 && e.clientY >= h - 130
     // 页目录（缩略图栏）在底部，热区给宽一点：整条底边都算
     hoverThumb.value = e.clientY >= h - 150
@@ -260,6 +282,15 @@ onMounted(() => {
         layer.style.setProperty('margin', '0', 'important')
         layer.style.setProperty('height', 'auto', 'important')
     }
+    /*
+     * 跟着顶栏的真实高度调整热区：换行数变了（窗口缩放、副屏、旋转）
+     * 热区必须一起变，否则又会退化成"只能看到一部分"。
+     */
+    measureTopHotZone()
+    if (layer && typeof ResizeObserver !== 'undefined') {
+        topBarObserver = new ResizeObserver(() => measureTopHotZone())
+        topBarObserver.observe(layer)
+    }
     window.addEventListener('pointermove', handlePointerMove, { passive: true })
     document.addEventListener('pointerleave', handlePointerLeave)
     syncFullscreenState()
@@ -278,17 +309,9 @@ watch(isFullscreen, (full) => {
     }
 })
 
-/*
- * 触屏：全屏进来就隐藏按钮，退出就恢复。
- * 只在非精确指针设备上生效，桌面仍走 hover 那一套。
- */
-watch(isFullscreen, (full) => {
-    if (!pointerMode.value) {
-        touchImmersive.value = full
-    }
-})
-
 onUnmounted(() => {
+    topBarObserver?.disconnect()
+    topBarObserver = null
     window.removeEventListener('pointermove', handlePointerMove)
     document.removeEventListener('pointerleave', handlePointerLeave)
     document.removeEventListener('fullscreenchange', syncFullscreenState)
@@ -313,19 +336,6 @@ div {
      * 只在 pointer-mode（有精确指针的桌面环境）下生效，触屏保持常显。
      * 隐藏时同时关掉 pointer-events，避免看不见的按钮挡住翻页点击。
      */
-    /* 触屏全屏：所有浮层按钮一律隐藏，直到用户退出全屏 */
-    &.touch-immersive {
-        :deep(.top-bar),
-        :deep(.thumb-panel.bottom),
-        :deep(.bottom-pagination),
-        > .top-bar-layer,
-        > .status-pannel {
-            opacity: 0 !important;
-            pointer-events: none !important;
-            transition: opacity 0.22s ease;
-        }
-    }
-
     /* 触屏全屏：所有浮层按钮一律隐藏，直到用户退出全屏 */
     &.touch-immersive {
         :deep(.top-bar),

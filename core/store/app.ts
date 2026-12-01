@@ -1628,8 +1628,47 @@ export const storeAction = {
          * EH / NH 的比例本来就取自缩略图，是准的；用图片自身尺寸居中显示，
          * 比例有极小偏差时留一点白，比整页跳动好得多。
          */
+        /*
+         * 必须兜底。
+         *
+         * 渲染层是按 store.pageCount 逐页调用这个函数的，而 imgPageInfos
+         * 可能因为「后台补页还没同步」比 pageCount 短。越界时 info 是 undefined，
+         * 直接取 heightOfWidth 会在渲染期抛 TypeError，整块阅读区白屏——
+         * 用户的感受就是"滚到某一页之后就不加载了"。
+         * 返回一个中性的漫画页比例，比抛错好。
+         */
+        if (!info || !Number.isFinite(info.heightOfWidth) || info.heightOfWidth <= 0) {
+            return 1.4
+        }
         return info.heightOfWidth
     },
+}
+
+/**
+ * 把 imgPageInfos / thumbInfos 补齐到当前 pageCount。
+ *
+ * 只同步 pageCount 是不够的：这两个数组是 init 时 chapter 的一份快照，
+ * 后台补页（wnacg 边扫边补）只改了数字，数组长度不会跟着涨。
+ * 这里只**追加**缺失的尾部项，不动已有项——已有项上挂着运行时写入的
+ * displaySrc / localBlobSrc，整体替换会把这些状态一起丢掉。
+ */
+function syncPageInfoArrays(): void {
+    const svc = runtimeAlbumService
+    if (!svc) {
+        return
+    }
+    try {
+        const infos = svc.getImgPageInfos()
+        for (let i = store.imgPageInfos.length; i < store.pageCount && i < infos.length; i++) {
+            store.imgPageInfos.push(JSON.parse(JSON.stringify(infos[i])))
+        }
+        const thumbs = svc.getThumbInfos(false)
+        for (let i = store.thumbInfos.length; i < store.pageCount && i < thumbs.length; i++) {
+            store.thumbInfos.push(JSON.parse(JSON.stringify(thumbs[i])))
+        }
+    } catch (e) {
+        // 补页失败不该影响阅读，缺的页按兜底比例渲染
+    }
 }
 
 let isInited = false
@@ -1639,11 +1678,12 @@ export function init(albumService: AlbumService) {
     // init() again with a fresh service instead of tearing down the app.
     store.pageCount = albumService.getPageCount()
     runtimeAlbumService = albumService
-    // 页数可能后续增长（wnacg 边扫边补），回调里同步一次
+    // 页数可能后续增长（wnacg 边扫边补），回调里同步页数**并补齐两个数组**
     albumService.setPageCountListener?.(() => {
         const count = albumService.getPageCount()
         if (count !== store.pageCount) {
             store.pageCount = count
+            syncPageInfoArrays()
         }
     })
 
@@ -1656,6 +1696,18 @@ export function init(albumService: AlbumService) {
     store.imgPageInfos = JSON.parse(JSON.stringify(imgPageInfos))
     
     store.albumTitle = albumService.getTitle()
+    /*
+     * 换作品时必须把 updater 一起清掉。
+     *
+     * 滚动视图靠这个字段判断「这次页码变化是不是我自己滚出来的」：
+     *   若 updater 属于自己 → 不做程序化滚动（否则会打架）
+     *   否则 → 主动滚到当前页
+     * SPA 站（pixiv）打开下一个作品时页面不刷新，这个字段还留着上一篇的
+     * 'album_scroll_view'，于是新作品的起始页（比如第 11 页）不会被滚过去，
+     * 视口停在旧的滚动位置（通常就是顶部）——表现正是
+     * 「从第 11 页进入，却从第 1 页开始」。
+     */
+    store.curViewIndexUpdater = ''
     store.curViewIndex = albumService.getCurPageIndex()
     store.pageTurnAnimationMode = readPageTurnAnimationMode()
     applyUnifiedSettingsPreference()

@@ -224,7 +224,14 @@ function onSelectPage(pageNumber: number) {
             gap: 12px;
             justify-content: start;
             align-content: start;
-            min-height: 640px;
+            /*
+             * 这里**不能**再写 min-height: 640px。
+             * 同一规则里后写的会覆盖上面的 min-height: 0，把 flex:1 的收缩彻底封死；
+             * 父级 .panel 是 max-height: min(90vh, 900px) + overflow: hidden，
+             * 于是 640(grid) + 46(.pager-row) 一超高，分页条就被裁到可视区外且滚不到，
+             * 表现是「短屏（iPhone SE / 横屏 / 小窗口）上整本缩略图翻不了页」。
+             * 内容少时让 grid 自然高度就行，不需要撑满。
+             */
 
             &.distributed {
                 justify-content: space-between;

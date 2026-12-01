@@ -28,7 +28,7 @@ const teleportTarget = computed(() => getMountPoint() || document.body)
 
 import FlatButton from './FlatButton.vue'
 import MdRenderer from '../../utils/MdRenderer'
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
 
 interface Operation {
     name: string
@@ -88,16 +88,42 @@ function enter(e) {
     return true
 }
 
+/*
+ * Enter 键监听必须能真正解绑。
+ *
+ * 原来只有一个裸 setTimeout，没有保存 id、也没有 onBeforeUnmount：
+ *   1. 200ms 内关掉对话框时，removeEventListener 先跑、定时器后跑，
+ *      结果是在**关闭之后**才把监听装上，之后按 Enter 会执行一个已关闭对话框的确认动作；
+ *   2. 组件被 v-if 销毁（比如 PopSlider 里的这个提示）时监听留在 document 上，
+ *      每次按键都白跑一遍，且可能作用到早已不存在的对话框。
+ */
+let enterTimer: number | undefined
+
+function bindEnter(): void {
+    window.clearTimeout(enterTimer)
+    enterTimer = window.setTimeout(() => {
+        enterTimer = undefined
+        document.addEventListener('keydown', enter)
+    }, 200)
+}
+
+function unbindEnter(): void {
+    if (enterTimer !== undefined) {
+        window.clearTimeout(enterTimer)
+        enterTimer = undefined
+    }
+    document.removeEventListener('keydown', enter)
+}
+
 watch(() => props.active, newVal => {
     if (newVal) {
-        setTimeout(() => {
-            document.addEventListener('keydown', enter);
-        }, 200);
+        bindEnter()
     } else {
-        document.removeEventListener('keydown', enter);
-
+        unbindEnter()
     }
 })
+
+onBeforeUnmount(unbindEnter)
 </script>
 
 <style lang="scss" scoped>

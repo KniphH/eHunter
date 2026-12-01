@@ -639,8 +639,20 @@ class SuperResRenderer {
             }
 
             const outTexture = this.acquireRenderTexture(outWidth, outHeight)
-            const framebuffer = this.getFramebuffer(outTexture)
-            const compiled = this.getProgram(pass)
+            /*
+             * 从这里往后只要抛错，这张纹理就既不在 textureCache、也不在池里，
+             * resetTextures 扫不到它 —— 每失败一次漏一张 RGBA16F（大图单片上百 MB）。
+             * 用户放入一个编译不过的 .glsl 时就是每页漏一张。
+             */
+            let framebuffer: WebGLFramebuffer
+            let compiled: CompiledProgram
+            try {
+                framebuffer = this.getFramebuffer(outTexture)
+                compiled = this.getProgram(pass)
+            } catch (error) {
+                this.recycleTexture({ tex: outTexture, w: outWidth, h: outHeight, reusable: true })
+                throw error
+            }
             const program = compiled.program
 
             gl.useProgram(program)
@@ -819,7 +831,16 @@ function normalizeShaderFiles(raw: any): SuperResShaderFile[] {
  * 这两类立刻无限重试只会把 CPU 打满，画面不会变好。
  */
 function isPermanentRenderError(message: string): boolean {
-    return /shader compile failed|createShader failed|createProgram failed|program link failed|no_webgl2|no_color_buffer_float|no_shader_selected|image_too_large|exceeds max texture size|superres_input_too_large|canvas_too_small|texture_alloc_failed|empty_output|superres_fetch_timeout/i.test(message)
+    /*
+     * 名单必须覆盖「不重试一万次也还是同样结果」的全部情形。
+     *
+     * 漏掉的后果不是"多试几次"：scheduleRetry 不设次数上限、固定 250ms，
+     * 一个每次必错的错误会变成每 250ms 跑一次
+     * （readActiveShaderFiles + 整段 shader 正则解析 + 一次完整渲染），永不自停，
+     * 只有 clearCache 能停。所以 unsupported_components / no_pass_parsed /
+     * framebuffer / 纹理分配失败 这些确定性的错误也必须在这里。
+     */
+    return /shader compile failed|createShader failed|createProgram failed|program link failed|no_webgl2|no_color_buffer_float|no_shader_selected|no_pass_parsed|unsupported_components|image_too_large|exceeds max texture size|superres_input_too_large|canvas_too_small|texture_alloc_failed|texture_incomplete|framebuffer|empty_output|superres_fetch_timeout/i.test(message)
 }
 
 /** 只取启用的文件（执行链用） */
@@ -1126,27 +1147,31 @@ class SuperResolutionService {
                 if (this.generation !== generationAtStart) {
                     return sourceUrl
                 }
-                this.failed.set(sourceUrl, Date.now())
                 const reason = String(error && (error as Error).message || error)
                 this.lastFailure = reason
                 Logger.logText('SUPERRES', `failed: ${sourceUrl} ${reason}`)
                 /*
-                 * 着色器编译/链接失败、环境不支持这类问题是**配置或硬件**层面的，
-                 * 立刻重试一亿次也还是同样的错。这类不排重试（用户换文件后会 clearCache 重新开始）。
-                 * 其余失败（编码失败、context lost）都是瞬时的，隔 RETRY_DELAY_MS 重试。
-                 */
-                /*
-                 * 「本地副本还没就绪」单独处理：既不重试、也不记永久。
+                 * 「本地副本还没就绪」单独处理：既不重试、也不记永久、**也不记 failed**。
                  *
                  * 首屏那几页的 ensureLocalBlobSrc 是异步的，loaded 触发超分时
                  * blob 往往还没到位，读到的是跨域 <img>，必然 local_unreadable。
                  * 如果按永久失败记账，等 1~3 秒后 blob 到了、<img> 重建、
                  * loaded 再次触发时会被永久名单挡回去——本场会话内这几页
                  * 永远不超分。正确做法是静默放过，等下一次 loaded 自然重来。
+                 *
+                 * 连 failed 也不能记：这条分支不排重试，写进去就没有代码会清它，
+                 * 而 prefetch 用的是 failed.has（不看冷却时间），
+                 * 于是这页整场会话都不会再被预取。
                  */
                 if (/superres_local_unreadable|superres_tainted/i.test(reason)) {
                     return sourceUrl
                 }
+                this.failed.set(sourceUrl, Date.now())
+                /*
+                 * 着色器编译/链接失败、环境不支持这类问题是**配置或硬件**层面的，
+                 * 立刻重试一亿次也还是同样的错。这类不排重试（用户换文件后会 clearCache 重新开始）。
+                 * 其余失败（编码失败、context lost）都是瞬时的，隔 RETRY_DELAY_MS 重试。
+                 */
                 if (isPermanentRenderError(reason)) {
                     // 其余永久失败：记账，之后 resolve 直接跳过
                     this.permanentFailures.add(sourceUrl)
@@ -1423,6 +1448,15 @@ class SuperResolutionService {
             let worstKey: string | undefined
             let worstPriority = -Infinity
             for (const key of this.resultCache.keys()) {
+                /*
+                 * 绝不淘汰刚写进来这一项。
+                 * 它同样参与「priority 最大」的比较，当缓存上限被设成 1~3 时，
+                 * 算一页比缓存里任何一页都远的图，它会立刻把自己淘汰掉并 revoke，
+                 * 而 resolve 仍把那个已经失效的 blob 地址返回给调用方——图片直接裂开。
+                 */
+                if (key === sourceUrl) {
+                    continue
+                }
                 const value = this.cachePriority.get(key) ?? 0
                 if (value > worstPriority) {
                     worstPriority = value
@@ -1543,8 +1577,23 @@ class SuperResolutionService {
         // GPU 上下文丢了以后所有绘制都变成空操作，继续用这个 slot 只会产出空图
         canvas.addEventListener('webglcontextlost', (event) => {
             event.preventDefault()
+            const lost = this.slots[workerId]
             Logger.logText('SUPERRES', `webgl context lost (worker ${workerId}), slot dropped, will rebuild on next render`)
-            this.slots[workerId] = null
+            /*
+             * 必须真正 dispose，不能只把引用置 null：
+             * renderer 手里的纹理、FBO、program 以及 GL 上下文都还活着，
+             * 而 releaseSlotAt 只会遍历 slots，已经置 null 的那个再也扫不到，
+             * 等于每丢一次上下文就永久泄漏一整套 GL 资源。
+             *
+             * 还要比对 canvas 身份：这个监听绑定在本次创建的 canvas 上，
+             * 新 slot 建好之后旧监听仍可能迟到触发，
+             * 那时无条件 `slots[workerId] = null` 会把**新的** slot 摘掉，
+             * 新 renderer 从此无人引用、永不释放。
+             */
+            if (lost && lost.canvas === canvas) {
+                lost.renderer.dispose()
+                this.slots[workerId] = null
+            }
         })
 
         const renderer = new SuperResRenderer(gl)
@@ -1618,7 +1667,16 @@ class SuperResolutionService {
                 throw new Error(`superres_input_too_large_${imageElement.naturalWidth}x${imageElement.naturalHeight}`)
             }
         }
-        if (imageElement && imageElement.complete && imageElement.naturalWidth > 0) {
+        /*
+         * 只有「还没有位图」时才去读 <img>。
+         *
+         * 上面那段注释已经把道理写清楚了：<img> 可能还挂着跨域原地址，
+         * 读它会得到被污染的位图、甚至直接 reject。所以本地 blob 优先，
+         * 而且**一旦拿到了就不能再被覆盖**——原来这里少了 !bitmap，
+         * 每次都会把已经解码好的 blob 位图丢掉（且不 close，finally 只关最后一个），
+         * 一页泄漏一张整图，同时把「最可靠的一条路」彻底废掉。
+         */
+        if (!bitmap && imageElement && imageElement.complete && imageElement.naturalWidth > 0) {
             try {
                 bitmap = await createImageBitmap(imageElement)
             } catch (error) {

@@ -25,7 +25,7 @@
 import AwesomeScrollView from './widget/AwesomeScrollView.vue'
 import Pagination from './widget/Pagination.vue'
 import PageView from './PageView.vue'
-import { store, storeAction, computedVolIndex, computedVolFirstIndex, computedVolPageIndexList, computedVolumeSum, computedCurVolNo, computedVolPreloadPageIndexList } from '../store/app'
+import { store, storeAction, computedVolFirstIndex, computedVolPageIndexList, computedVolumeSum, computedCurVolNo, computedVolPreloadPageIndexList } from '../store/app'
 import { ref, computed, watch, inject, onMounted, nextTick, onUnmounted } from 'vue'
 
 const updater = 'album_scroll_view'
@@ -104,11 +104,20 @@ async function scrollToCurIndex() {
     if (!pageContainers.value) {
         return
     }
-    if (computedVolIndex.value == 0) {
-        scrollView.value!.scrollTo(0, animationTime)
-        return
-    }
-    const target = pageContainers.value[computedVolIndex.value]
+    /*
+     * 下标必须按「跨卷展开后的位置」来算。
+     *
+     * pageContainers 对应的是 renderedPageIndexList（renderedVolumes 里有
+     * cur-1、cur、cur+1 好几卷，整体摊平），下标是在所有已渲染页里的位置；
+     * 而 computedVolIndex 只是**当前卷内**的偏移（curViewIndex - 卷首）。
+     * 两者只在渲染起点恰好是当前卷时才相等，否则差整整一个 volumeSize，
+     * 于是"从第 250 页进入"会滚到第 150 页。
+     *
+     * 原来还有一处 `computedVolIndex == 0 → 滚到顶部`：卷内第一页正好命中它，
+     * 第 100 页（volumeSize=100）会被直接滚到最顶，同样是错的。
+     */
+    const localIndex = renderedPageIndexList.value.indexOf(store.curViewIndex)
+    const target = localIndex >= 0 ? pageContainers.value[localIndex] : null
     if (!target) {
         scrollView.value.scrollTo(0, animationTime)
         return

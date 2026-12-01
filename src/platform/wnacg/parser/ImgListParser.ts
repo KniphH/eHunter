@@ -14,16 +14,28 @@ export class ImgListParser {
         const data = parseInitData(scriptText)
         const urls: Array<unknown> = Array.isArray(data.page_url) ? data.page_url : []
         const sizes: Array<unknown> = Array.isArray(data.page_size) ? data.page_size : []
-        this.items = urls
-            .filter((url): url is string => typeof url === 'string' && url.trim() !== '')
-            .map((url, index) => {
-                const size = Array.isArray(sizes[index]) ? sizes[index] as Array<unknown> : []
-                return {
-                    url: normalizeImgUrl(url),
-                    width: Number(size[0]) || 0,
-                    height: Number(size[1]) || 0
-                }
+        /*
+         * page_url 与 page_size 是**按下标一一对应**的。
+         * 原来先 filter 再 map，一旦中间有某一项被过滤掉，
+         * map 的 index 就不再是原数组下标，从那一项开始后面所有尺寸都错位
+         * （最后一页还会取到 undefined → 0），结果是 heightOfWidth 用错比例、
+         * 书页模式横向拉伸。
+         * 这里改成按原始下标遍历，过滤只影响是否 push，不影响取 size。
+         */
+        const items: Array<WnacgImgListItem> = []
+        for (let index = 0; index < urls.length; index++) {
+            const url = urls[index]
+            if (typeof url !== 'string' || url.trim() === '') {
+                continue
+            }
+            const size = Array.isArray(sizes[index]) ? sizes[index] as Array<unknown> : []
+            items.push({
+                url: normalizeImgUrl(url),
+                width: Number(size[0]) || 0,
+                height: Number(size[1]) || 0
             })
+        }
+        this.items = items
         if (this.items.length === 0) {
             throw new Error('No image found in wnacg image list')
         }
