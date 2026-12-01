@@ -1102,6 +1102,12 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         settlePending(false)
         clearElapsedTimer()
         clearAutoRetryTimer()
+        /*
+         * 15 秒一次的「离开焦点页后仍再试一次超分」定时器也必须清。
+         * 滚动模式下 PageView 会被反复回收重建，漏掉它每回收一页就留下一个
+         * 仍在跑的定时器，继续往超分队列里塞已经不可见的页，白占 GPU。
+         */
+        clearSuperResRetry()
         for (const url of ownBlobUrls) {
             URL.revokeObjectURL(url)
         }
