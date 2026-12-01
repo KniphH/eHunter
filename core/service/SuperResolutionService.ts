@@ -929,6 +929,15 @@ class SuperResolutionService {
      * 现在只在一段时间内跳过，过后允许重试。
      */
     private failed = new Map<string, number>()
+    /**
+     * 永久失败：重试一万次也是同样结果的页（输入过大、着色器编译失败等）。
+     *
+     * 和 failed 分开是必要的：failed 配合 FAILED_RETRY_MS 做「冷却后重试」，
+     * 而 FAILED_RETRY_MS 现在是 0（等于没有冷却），所以只靠 failed 的话
+     * 每次 resolve 都会重新跑一遍——`superres_input_too_large_0x0` 这种
+     * 已经确定超不了的页会被反复重试，白烧 CPU，日志和统计里也一直刷失败。
+     */
+    private permanentFailures = new Set<string>()
     /** 最近一次超分失败的可读原因，状态浮层直接显示，省得用户去翻控制台 */
     lastFailure = ''
     /** 待渲染任务，按 priority 出队（见 renderQueue.takeNextJob） */
@@ -1029,6 +1038,10 @@ class SuperResolutionService {
             this.hitCount++
             return cached.result.url
         }
+        // 永久失败的页直接返回原图，不再尝试
+        if (this.permanentFailures.has(sourceUrl)) {
+            return sourceUrl
+        }
         const failedAt = this.failed.get(sourceUrl)
         if (failedAt !== undefined && Date.now() - failedAt < FAILED_RETRY_MS) {
             return sourceUrl
@@ -1055,6 +1068,7 @@ class SuperResolutionService {
                 this.lastFailure = ''
                 this.retryAttempts.delete(sourceUrl)
                 this.clearRetry(sourceUrl)
+                this.permanentFailures.delete(sourceUrl)
                 Logger.logText('SUPERRES', `ok ${result.sourceWidth}x${result.sourceHeight} -> ${result.width}x${result.height}, ${Math.round(result.costMs)}ms, ${result.params} passes`)
                 return result.url
             })
@@ -1076,7 +1090,10 @@ class SuperResolutionService {
                  * 立刻重试一亿次也还是同样的错。这类不排重试（用户换文件后会 clearCache 重新开始）。
                  * 其余失败（下载中断、context lost、编码失败）都是瞬时的，立刻重试。
                  */
-                if (!isPermanentRenderError(reason)) {
+                if (isPermanentRenderError(reason)) {
+                    // 永久失败：记账，之后 resolve 直接跳过
+                    this.permanentFailures.add(sourceUrl)
+                } else {
                     this.scheduleRetry(sourceUrl, priority)
                 }
                 return sourceUrl
@@ -1090,7 +1107,8 @@ class SuperResolutionService {
 
     /** 预取：结果只进缓存，不关心返回值。priority 同 resolve */
     prefetch(sourceUrl: string, priority: number = DEFAULT_RENDER_PRIORITY): void {
-        if (!sourceUrl || this.resultCache.has(sourceUrl) || this.failed.has(sourceUrl)) {
+        if (!sourceUrl || this.resultCache.has(sourceUrl) || this.failed.has(sourceUrl)
+            || this.permanentFailures.has(sourceUrl)) {
             return
         }
         void this.resolve(sourceUrl, priority)
@@ -1149,6 +1167,8 @@ class SuperResolutionService {
         this.cachePriority.clear()
         this.ownUrls.clear()
         this.failed.clear()
+        // 换算法文件 / 改编码参数后，之前判定的「永久失败」可能已经不成立，一并清掉
+        this.permanentFailures.clear()
         for (const timer of this.retryTimers.values()) {
             clearTimeout(timer)
         }
