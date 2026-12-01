@@ -1,9 +1,16 @@
 <template>
-    <Transition name="slide-fade">
-        <div ref="popoverRef" class="popover" v-if="active" :style="mergedStyle" @click.stop="">
+    <!--
+        fixed 模式下 teleport 到 body：脱离祖先的 overflow 裁剪。
+        顶栏需要横向滚动（overflow-x: auto），而 overflow 一旦非 visible，
+        另一个轴也会被强制裁剪，绝对定位的下拉面板就会被切掉一半。
+    -->
+    <Teleport to="body" :disabled="!fixed">
+        <Transition name="slide-fade">
+            <div ref="popoverRef" class="popover" :class="{ 'popover-fixed': fixed }" v-if="active" :style="mergedStyle" @click.stop="">
                 <slot></slot>
-        </div>
-    </Transition>
+            </div>
+        </Transition>
+    </Teleport>
 </template>
 
 <script setup lang="ts">
@@ -13,6 +20,10 @@ const props = defineProps({
   active: Boolean,
   customStyle: Object,
   isCloseToRight: Boolean,
+  /** 用 fixed 定位并 teleport 到 body，避免被祖先 overflow 裁剪 */
+  fixed: Boolean,
+  /** fixed 模式下的定位锚点元素 */
+  anchor: Object,
 })
 
 const emit = defineEmits(['close'])
@@ -21,9 +32,30 @@ const popoverRef = ref<HTMLElement | null>(null)
 const offsetX = ref(0)
 const offsetY = ref(0)
 
+const fixedStyle = ref<Record<string, string>>({})
+
+watch(() => props.active, (open) => {
+    if (!open || !props.fixed) {
+        return
+    }
+    const el = props.anchor as HTMLElement | null
+    if (!el) {
+        return
+    }
+    const rect = el.getBoundingClientRect()
+    fixedStyle.value = {
+        left: `${Math.round(rect.left)}px`,
+        top: `${Math.round(rect.bottom + 4)}px`,
+    }
+}, { immediate: true })
+
 const mergedStyle = computed(() => {
+    const base = { ...(props.customStyle || {}) }
+    if (props.fixed) {
+        return { ...base, ...fixedStyle.value }
+    }
     return {
-        ...(props.customStyle || {}),
+        ...base,
         transform: `translate(${offsetX.value}px, ${offsetY.value}px)`,
     }
 })
@@ -120,6 +152,15 @@ watch(() => props.active, async (newVal, oldVal) => {
     position: absolute;
     top: 100%;
     left: 0;
+
+    /* teleport 到 body 后必须改 fixed，否则绝对定位找不到锚点 */
+    &.popover-fixed {
+        position: fixed;
+        top: auto;
+        z-index: 30000;
+        margin: 0;
+    }
+
     background: white;
     border-radius: 2px;
     color: black;
