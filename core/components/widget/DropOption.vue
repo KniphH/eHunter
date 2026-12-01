@@ -1,8 +1,8 @@
 <template>
-    <div class="drop-option" ref="rootRef" @click="onSelect">
+    <div class="drop-option" @click="onSelect">
         <div class="text clickable no-select">{{ curValName }}</div>
         <DropDownIcon class="icon-drop-down clickable no-select" />
-        <popover :active="active" fixed :anchor="rootRef" :custom-style="{ 'margin-left': '7px' }" @close="onClose">
+        <popover :active="active" :custom-style="{ 'margin-left': '7px', 'margin-top': '4px' }" @close="onClose">
             <div class="options no-select">
                 <div class="item" v-for="(item, index) in list" :key="item.name || item.i18nKey"
                     @click="onClick(index)">
@@ -26,8 +26,6 @@ interface ListItem {
     abbrI18nKey?: string
     val: string | number
 }
-
-const rootRef = ref<HTMLElement | null>(null)
 
 const props = withDefaults(defineProps<{
     list: Array<ListItem>,

@@ -78,15 +78,17 @@ const isMeasuring = ref(false)
 let checkOverlapTimer: number | null = null
 
 // 获取元素的样式
-function getItemStyle(index: number): CSSProperties {
-    if (isMeasuring.value) {
-        // 测量阶段：使用 visibility: hidden 保持布局但不可见
-        return { visibility: 'hidden' }
-    }
-    // 正常阶段：根据 itemVisibility 决定是否显示
-    if (itemVisibility.value[index] === false) {
-        return { display: 'none' }
-    }
+function getItemStyle(_index: number): CSSProperties {
+    /*
+     * 不再按「放不放得下」隐藏选项。
+     *
+     * 原来 checkOverlap 会算出哪些项和右侧浮动按钮重叠，然后把它们设成
+     * display: none。窄屏（手机竖屏、竖放的副屏）下大部分选项因此直接消失，
+     * 用户既看不到、也无法通过横向滚动找回来——因为元素根本不在页面里。
+     *
+     * 现在改为容器换行（flex-wrap），所有选项都渲染；顶栏高度自适应，
+     * 放不下的排到第二行。会多占一点画面，但设置项真正可及。
+     */
     return {}
 }
 
@@ -295,29 +297,23 @@ div {
         background: $accent_color;
         font-size: 14px;
         transition: all 0.3s ease;
-        height: v-bind('store.topBarHeight + "px"');
         /*
-         * 视口不够宽时横向滚动，而不是把后面的选项截掉或挤变形。
+         * 高度自适应 + 换行。
          *
-         * min-width: 0 是关键：flex 子项默认 min-width: auto，
-         * 内容有多宽就撑多宽，overflow-x 会失效——滚动区根本不会出现。
-         * 滚动条外观隐藏，避免在细长条里显得突兀。
+         * 窄屏下选项排到第二行，而不是被藏掉。min-height 保持单行时的观感，
+         * 避免只有一两个选项时顶栏变得过薄。
+         * padding-right 给右侧那组浮动按钮（更多/开关/关闭）让位，
+         * 否则换行后的第二行末尾会被它们盖住。
          */
-        min-width: 0;
-        overflow-x: auto;
-        overflow-y: hidden;
-        scrollbar-width: none;
-        &::-webkit-scrollbar {
-            display: none;
-        }
+        height: auto;
+        min-height: v-bind('store.topBarHeight + "px"');
+        flex-wrap: wrap;
+        padding-right: 132px;
+        row-gap: 2px;
+        overflow: visible;
 
         >.item {
-            /*
-             * 不许被压缩。
-             * flex 容器宽度不够时默认会压缩每个子项，文字被挤掉、
-             * 下拉框变形——看起来就是「只显示了一部分」。
-             * 固定住宽度，让溢出的部分交给容器横向滚动。
-             */
+            /* 不许压缩：文字被挤掉、下拉变形，同样表现为「只显示一部分」 */
             flex-shrink: 0;
             margin-left: 18px;
             position: relative;
