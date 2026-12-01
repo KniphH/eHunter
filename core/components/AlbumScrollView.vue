@@ -7,7 +7,6 @@
         </div>
         <!-- scroll view -->
         <awesome-scroll-view ref="scrollView" class="scroll-view" v-if="store.imgPageInfos && store.imgPageInfos.length > 0"
-            :document-scroll="documentScroll"
             :on-scroll-stopped="onScrollStopped" @topIn="storeAction.setTopBar(true)" :listen-scroll="true"
             @topLeave="storeAction.setTopBar(false)">
             <h1>{{ store.albumTitle }}</h1>
@@ -28,7 +27,6 @@ import Pagination from './widget/Pagination.vue'
 import PageView from './PageView.vue'
 import { store, storeAction, computedVolIndex, computedVolFirstIndex, computedVolPageIndexList, computedVolumeSum, computedCurVolNo, computedVolPreloadPageIndexList } from '../store/app'
 import { ref, computed, watch, inject, onMounted, nextTick, onUnmounted } from 'vue'
-import { documentScrollActive } from '../../src/mobileRootScroll'
 
 const updater = 'album_scroll_view'
 const animationTime = 800
@@ -40,7 +38,6 @@ const pageContainers: any = ref(null)
  * 两套坐标要分别处理：内部滚动用 offsetTop（相对 offsetParent），
  * 文档滚动用「元素绝对 Y」。用响应式 ref：组件可能在 enable 之前就建好了。
  */
-const documentScroll = documentScrollActive
 
 function onScrollStopped(position: number) {
     scrollPosition.value = position
@@ -60,19 +57,15 @@ watch(scrollPosition, position => {
         return
     }
     let index
-    if (documentScroll.value) {
-        // 文档滚动：用元素在文档中的绝对 Y 与视口底部比较
-        if (window.scrollY > 0) {
-            const viewportBottom = window.scrollY + window.innerHeight
-            const reversed = cons.concat().reverse()
-            const found = reversed.find((item: HTMLElement) =>
-                item.getBoundingClientRect().top + window.scrollY <= viewportBottom)
-            const result = found ? cons.indexOf(found) : cons.length - 1
-            index = renderedPageIndexList.value[result] ?? 0
-        } else {
-            index = renderedPageIndexList.value[0] ?? 0
-        }
-    } else if (scrollPosition.value !== 0) {
+    /*
+     * 与上游原版一致：页顶部越过视口底部就算当前页。
+     *
+     * 这里曾经有一整套「移动端文档滚动」分支（为了让地址栏收起），
+     * 它把滚动交给根滚动器，导致内部容器 scrollTop 恒为 0，
+     * 这套基于 offsetTop/scrollTop 的判定彻底失效。
+     * 该模式已整体移除，逻辑回归原版。
+     */
+    if (scrollPosition.value !== 0) {
         /*
          * 判据改成：哪一页盖住了屏幕中心。
          *
@@ -120,10 +113,7 @@ async function scrollToCurIndex() {
         scrollView.value.scrollTo(0, animationTime)
         return
     }
-    // 文档滚动要传绝对 Y；内部滚动传相对容器顶部的 offsetTop
-    const offset = documentScroll.value
-        ? target.getBoundingClientRect().top + window.scrollY - 100
-        : target.offsetTop - 100
+    const offset = target.offsetTop - 100
     scrollView.value.scrollTo(offset, animationTime)
 }
 

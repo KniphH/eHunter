@@ -105,7 +105,6 @@ onMounted(() => {
 @import './style/_variables';
 @import './style/_markdown';
 @import './style/_normalize';
-@import './style/_doc-scroll';
 
 .ehunter-app {
     /*
