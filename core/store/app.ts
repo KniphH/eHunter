@@ -1240,7 +1240,17 @@ export const storeAction = {
                 if (!store.superResEnabled || !upgraded || upgraded === originalSrc) {
                     return
                 }
-                storeAction.setImgPageInfoDisplaySrc(index, upgraded)
+                /*
+                 * 贴回去之前必须确认这页的源图还是发起时那张。
+                 * 换编码/换算法是异步重算，期间用户可能点了换源或刷新，
+                 * 源图已经变了；此时把旧算法的结果写到 displaySrc 上，
+                 * 而 displaySrc 是渲染最高优先级，页面会一直显示那张旧图、不会自愈。
+                 * 上面 upgradeAllLoadedPages 里同样的场景是有这层校验的，这里漏了。
+                 */
+                const current = store.imgPageInfos[index]
+                if (current && current.src === originalSrc) {
+                    storeAction.setImgPageInfoDisplaySrc(index, upgraded)
+                }
             })
         })
     },
@@ -1303,7 +1313,11 @@ export const storeAction = {
                 if (!store.superResEnabled || !upgraded || upgraded === originalSrc) {
                     return
                 }
-                storeAction.setImgPageInfoDisplaySrc(index, upgraded)
+                // 同上：源图已经换掉的话，这张是旧算法的产物，不能贴上去
+                const current = store.imgPageInfos[index]
+                if (current && current.src === originalSrc) {
+                    storeAction.setImgPageInfoDisplaySrc(index, upgraded)
+                }
             })
         })
         // 5. 还没超分但已加载的页，按新算法补跑
