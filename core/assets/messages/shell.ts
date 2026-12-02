@@ -60,4 +60,9 @@ export const shell: Record<string, { cn: string, en: string, jp: string }> = {
         en: 'Quick preview',
         jp: 'クイックプレビュー'
     },
+    openLocalFolder: {
+        cn: '打开本地文件夹',
+        en: 'Open local folder',
+        jp: 'ローカルフォルダを開く'
+    },
 }

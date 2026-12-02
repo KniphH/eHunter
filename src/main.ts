@@ -14,6 +14,7 @@ import { isChallengeFrame, isCloudflareChallengeDocument } from './platform/clou
 import { challengeState } from '../core/store/challenge'
 import { hasNhentaiPageStructure } from './platform/nh/structure'
 import { LocalFolderAlbumService, pickFolder } from './local/folderService'
+import { promptPickFolder } from './local/folderPrompt'
 import PlatformService from './platform/base/service/PlatformService.js'
 import { Platform, type InitializationError } from './platform/types'
 
@@ -56,6 +57,8 @@ type EHunterUiBridge = {
   open: () => void
   close: () => void
   toggle: (show: boolean) => void
+  /** 由插件界面里的点击调用：只有真实点击才能弹出系统文件选择框 */
+  openLocalFolder: () => void
 }
 
 type WindowWithEHunterBridge = Window & {
@@ -345,6 +348,20 @@ const ensureMounted = (platform: Platform): HTMLElement => {
     ehunterApp = app
     isMounted = true
     mountedPlatform = platform
+    /*
+     * 桥接对象在这里挂，不只挂在 mountPlatform 里。
+     * 「打开本地文件夹」可能在没有任何平台挂载的情况下把阅读器拉起来
+     * （用户在随便一个页面点了菜单），那时 mountPlatform 根本没跑过，
+     * 阅读器里的"打开本地文件夹"菜单项就点不出东西。
+     */
+    ;(window as WindowWithEHunterBridge).__EHUNTER_UI__ = {
+      open: openEHunter,
+      close: closeEHunter,
+      toggle: toggleEHunterView,
+      openLocalFolder: () => {
+        void openLocalFolder()
+      }
+    }
   }
 
   return container
@@ -557,6 +574,8 @@ async function openLocalFolder(): Promise<void> {
 
   const service = new LocalFolderAlbumService(picked.files, picked.folderName)
   if (service.getPageCount() === 0) {
+    // 建 service 的时候已经为每个文件 createObjectURL 了，直接返回要还回去
+    service.dispose()
     console.warn('eHunter: 选中的文件夹里没有图片')
     return
   }
@@ -579,7 +598,18 @@ function registerLocalFolderMenu(): void {
     return
   }
   register('📁 打开本地文件夹', () => {
-    void openLocalFolder()
+    /*
+     * 这里**不能**直接 openLocalFolder()。
+     *
+     * 这个回调是脚本管理器从扩展进程发消息触发的，不属于页面上的用户手势，
+     * 浏览器不会给它用户激活，里面 pickFolder() 的 input.click() 会被静默拦截
+     * （既不弹框也不报错，看着就是"菜单点了没反应"）。
+     *
+     * 所以先挂一个提示层，真正由用户在页面上点一下按钮再开选择框。
+     */
+    promptPickFolder(() => {
+      void openLocalFolder()
+    })
   })
 }
 
@@ -701,11 +731,6 @@ function announceVerifyReadyIfPossible(): void {
 /** 创建容器、挂 UI 桥、按上次状态决定是否自动打开 */
 function mountPlatform(platform: Platform): void {
   ensureMounted(platform)
-  ;(window as WindowWithEHunterBridge).__EHUNTER_UI__ = {
-    open: openEHunter,
-    close: closeEHunter,
-    toggle: toggleEHunterView
-  }
   createEhunterSwitch(openEHunter)
   if (readEHunterStatus()) {
     openEHunter()

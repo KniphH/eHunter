@@ -9,7 +9,8 @@
                     @close="showMoreMenu = false"
                     @more-settings="storeAction.openMoreSettingsDialog()"
                     @quick-preview="storeAction.openThumbExpandDialog()"
-                    @download="storeAction.openDownloadConfirmDialog()" />
+                    @download="storeAction.openDownloadConfirmDialog()"
+                    @open-local-folder="openLocalFolder" />
             </div>
             <CircleIconButton class="button tips tips-left tips-down" icon-type="menu"
                 :title-content="i18n.toggleTopBar" :rotate="store.showTopBar" @click="storeAction.toggleShowTopBar()" size="normal"/>
@@ -123,6 +124,20 @@ function toggleMoreMenu() {
 
 function closeEHunter() {
     emit('closeEHunter')
+}
+
+/**
+ * 打开本地文件夹。
+ *
+ * 走 window 上的桥接对象，而不是直接 import main.ts 里的函数：
+ * 这里必须整条链路都是同步的，才能保住这次点击的用户激活，
+ * 否则 pickFolder() 里的 input.click() 会被浏览器拦掉。
+ */
+function openLocalFolder() {
+    const win = window as Window & {
+        __EHUNTER_UI__?: { openLocalFolder?: () => void }
+    }
+    win.__EHUNTER_UI__?.openLocalFolder?.()
 }
 
 function checkOverlap() {

@@ -41,7 +41,7 @@
           2) 视口高度取自被顶栏挤小的容器 offsetHeight
     -->
     <!-- pageCount 为 0 表示还没载入漫画（脚本注入但没点启动）：不渲染顶栏 -->
-    <div v-if="store.pageCount > 0" class="top-bar-layer" :style="topBarLayerStyle">
+    <div v-if="store.pageCount > 0" class="top-bar-layer" ref="topBarLayerRef" :style="topBarLayerStyle">
         <TopBar class="top-bar" @closeEHunter="closeReader"/>
     </div>
     <div v-if="store.pageCount > 0" class="status-pannel">
@@ -182,14 +182,13 @@ function onThumbExpandSelectPage(pageNumber: number) {
  * 强制开启会导致按钮永远看不见，所以 pointerMode 为 false 时保持常显、行为不变。
  */
 /*
- * 用内联样式，不用 CSS 类。
- *
- * 嵌套的 `> .top-bar-layer` 规则没有出现在构建产物里（scoped + 嵌套选择器的问题），
- * 试了几轮 CSS 都没能真正让顶栏脱离文档流——视口被它挤小，图片居中位置就跟着动
- * （顶栏一开，图片往上蹿）。内联样式优先级最高，也不经过 CSS 编译，最可靠。
+ * 定位交给样式表里的 `.reader-view > .top-bar-layer { position: fixed !important }`。
+ * 这里之前还写了一份 position: absolute 的内联样式并配了一段"用 setProperty 写
+ * !important"的代码，但插件整个挂在 Shadow DOM 里，`document.querySelector('.top-bar-layer')`
+ * 根本查不到节点——那段代码从来没执行过，纯属误导。删掉，别哪天有人把它救活
+ * 反而把 fixed 改成 absolute，又把图片顶歪。
  */
 const topBarLayerStyle = {
-    position: 'absolute',
     top: '0',
     left: '0',
     width: '100%',
@@ -227,11 +226,60 @@ const hoverThumb = ref(false)
 let topHotZonePx = 96
 let topBarObserver: ResizeObserver | null = null
 
+/*
+ * 必须用模板 ref 拿顶栏容器，不能用 document.querySelector。
+ * 阅读器整个挂在 Shadow DOM 里（main.ts 的 attachShadow），
+ * document 级查询穿不过 shadow 边界，永远返回 null —— 热区就恒等于保底值，
+ * 顶栏一换行，第二行后面的选项立刻被判定成"离开顶边"。
+ */
+const topBarLayerRef = ref<HTMLElement | null>(null)
+
 function measureTopHotZone(): void {
-    const layer = document.querySelector('.top-bar-layer') as HTMLElement | null
-    const height = layer ? layer.getBoundingClientRect().height : 0
+    const layer = topBarLayerRef.value
+    if (!layer) {
+        topHotZonePx = 96
+        return
+    }
+    /*
+     * 量的是里面的 nav（.top-bar），不是外面这层 .top-bar-layer。
+     *
+     * nav 是 absolute，不参与 layer 的尺寸计算，layer 的高度恒为 0。
+     * 只量 layer 的话结果永远退化成保底值 96。
+     */
+    const nav = layer.querySelector('.top-bar') as HTMLElement | null
+    const height = Math.max(
+        nav ? nav.getBoundingClientRect().height : 0,
+        layer.getBoundingClientRect().height,
+    )
     // 顶栏没渲染时也要能从顶边唤出，保底 96
     topHotZonePx = Math.max(96, Math.round(height) + 12)
+}
+
+/**
+ * 顶栏当前实际的下边界，**含展开中的下拉面板**。
+ *
+ * 下拉面板（.popover）绝对定位在按钮下方、top: 100%，必然会伸到热区以下。
+ * 如果只看 clientY <= 热区，鼠标往下一挪就被判成"离开顶栏"，
+ * 整条顶栏 opacity:0 + pointer-events:none —— 面板连着里面的选项一起消失，
+ * 于是离按钮越远的选项永远点不到（选项越多越明显）。
+ *
+ * 所以把打开着的面板底边也算进来，形成一个连续的判定带。
+ */
+function topHotBottom(): number {
+    let bottom = topHotZonePx
+    const layer = topBarLayerRef.value
+    if (!layer) {
+        return bottom
+    }
+    const panels = layer.querySelectorAll('.popover')
+    for (let i = 0; i < panels.length; i++) {
+        const rect = panels[i].getBoundingClientRect()
+        // 关闭动画残留 / 未渲染时尺寸为 0，跳过，否则会把热区拉到无关位置
+        if (rect.height > 0) {
+            bottom = Math.max(bottom, Math.round(rect.bottom) + 8)
+        }
+    }
+    return bottom
 }
 
 function handlePointerMove(e: PointerEvent): void {
@@ -241,7 +289,16 @@ function handlePointerMove(e: PointerEvent): void {
     const w = window.innerWidth
     const h = window.innerHeight
     // 顶栏热区：按顶栏实测高度（会换行），不是固定的一条边
-    hoverTop.value = e.clientY <= topHotZonePx
+    let inTop = e.clientY <= topHotZonePx
+    /*
+     * 只在顶栏已经显示时才往下延伸到下拉面板。
+     * 否则面板虽然不可见（opacity:0）却仍有布局尺寸，会在页面中部
+     * 凭空多出一块"隐形热区"，鼠标路过就把顶栏拉出来。
+     */
+    if (!inTop && hoverTop.value && e.clientY <= topHotBottom()) {
+        inTop = true
+    }
+    hoverTop.value = inTop
     hoverBottom.value = e.clientX >= w - 220 && e.clientY >= h - 130
     // 页目录（缩略图栏）在底部，热区给宽一点：整条底边都算
     hoverThumb.value = e.clientY >= h - 150
@@ -251,6 +308,31 @@ function handlePointerLeave(): void {
     hoverTop.value = false
     hoverBottom.value = false
     hoverThumb.value = false
+}
+
+/**
+ * 给当前这块顶栏挂 ResizeObserver 并立刻量一次。
+ *
+ * 顶栏是 v-if 渲染的（没载入漫画时不出现），可能是挂载后才进 DOM，
+ * 也可能换作品时整个换掉，所以这个函数既在 onMounted 调，也在 ref 变化时调。
+ */
+function bindTopBarObserver(layer: HTMLElement | null): void {
+    topBarObserver?.disconnect()
+    topHotZonePx = 96
+    if (!layer) {
+        return
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+        if (!topBarObserver) {
+            topBarObserver = new ResizeObserver(() => measureTopHotZone())
+        }
+        const nav = layer.querySelector('.top-bar') as HTMLElement | null
+        if (nav) {
+            topBarObserver.observe(nav)
+        }
+        topBarObserver.observe(layer)
+    }
+    measureTopHotZone()
 }
 
 onMounted(() => {
@@ -264,33 +346,14 @@ onMounted(() => {
     pointerMode.value = !coarsePointer
     touchImmersive.value = coarsePointer && isFullscreen.value
     /*
-     * 直接给顶栏容器写 !important。
-     *
-     * CSS 和 :style 都没能让它脱离文档流（容器 offsetHeight 仍随顶栏变化，
-     * 图片居中位置跟着上移——表现就是「底部像多了个顶栏把图片往上推」）。
-     * style.setProperty 的第三个参数 'important' 是浏览器里优先级最高的写法，
-     * 任何样式表都压不过它。
-     */
-    const layer = document.querySelector('.top-bar-layer') as HTMLElement | null
-    if (layer) {
-        layer.style.setProperty('position', 'absolute', 'important')
-        layer.style.setProperty('top', '0', 'important')
-        layer.style.setProperty('left', '0', 'important')
-        layer.style.setProperty('width', '100%', 'important')
-        layer.style.setProperty('z-index', '10001', 'important')
-        layer.style.setProperty('pointer-events', 'none', 'important')
-        layer.style.setProperty('margin', '0', 'important')
-        layer.style.setProperty('height', 'auto', 'important')
-    }
-    /*
      * 跟着顶栏的真实高度调整热区：换行数变了（窗口缩放、副屏、旋转）
      * 热区必须一起变，否则又会退化成"只能看到一部分"。
+     *
+     * 观察的是 nav（.top-bar）：它的高度才是真实高度，外层 layer 恒为 0。
+     * 两个都观察，宽度变化 / 换行 / 顶栏显隐任一发生都会重算。
      */
-    measureTopHotZone()
-    if (layer && typeof ResizeObserver !== 'undefined') {
-        topBarObserver = new ResizeObserver(() => measureTopHotZone())
-        topBarObserver.observe(layer)
-    }
+    bindTopBarObserver(topBarLayerRef.value)
+    window.addEventListener('resize', measureTopHotZone)
     window.addEventListener('pointermove', handlePointerMove, { passive: true })
     document.addEventListener('pointerleave', handlePointerLeave)
     syncFullscreenState()
@@ -298,6 +361,12 @@ onMounted(() => {
     document.addEventListener('webkitfullscreenchange', syncFullscreenState as EventListener)
     document.addEventListener('mozfullscreenchange', syncFullscreenState as EventListener)
 })
+
+/*
+ * 顶栏是 v-if 渲染的（没载入漫画时不出现），onMounted 时往往还不在。
+ * 所以观察目标要等它真的进了 DOM 再挂，并在这时补一次测量。
+ */
+watch(() => topBarLayerRef.value, bindTopBarObserver, { immediate: true })
 
 /*
  * 触屏：全屏进来就隐藏按钮，退出就恢复。
@@ -312,6 +381,7 @@ watch(isFullscreen, (full) => {
 onUnmounted(() => {
     topBarObserver?.disconnect()
     topBarObserver = null
+    window.removeEventListener('resize', measureTopHotZone)
     window.removeEventListener('pointermove', handlePointerMove)
     document.removeEventListener('pointerleave', handlePointerLeave)
     document.removeEventListener('fullscreenchange', syncFullscreenState)

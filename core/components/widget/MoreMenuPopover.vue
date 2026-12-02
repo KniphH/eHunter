@@ -10,6 +10,9 @@
             <div class="item" @click="handleDownload">
                 <span>{{ i18n.download }}</span>
             </div>
+            <div class="item" @click="handleOpenLocalFolder">
+                <span>{{ i18n.openLocalFolder }}</span>
+            </div>
         </div>
     </Popover>
 </template>
@@ -22,7 +25,7 @@ defineProps({
     active: Boolean,
 })
 
-const emit = defineEmits(['close', 'more-settings', 'quick-preview', 'download'])
+const emit = defineEmits(['close', 'more-settings', 'quick-preview', 'download', 'open-local-folder'])
 
 function handleMoreSettings() {
     emit('more-settings')
@@ -37,6 +40,17 @@ function handleQuickPreview() {
 function handleDownload() {
     emit('download')
     emit('close')
+}
+
+function handleOpenLocalFolder() {
+    /*
+     * 先关菜单再发事件。
+     * 选文件夹会走一遍拆掉重挂阅读器的流程，菜单不能留在那儿。
+     * 必须保留这次点击的事件链：文件选择框只有同步在真实点击里
+     * 调 input.click() 才弹得出来，所以这里不做任何 await。
+     */
+    emit('close')
+    emit('open-local-folder')
 }
 </script>
 
