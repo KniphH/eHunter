@@ -6,16 +6,21 @@
             :class="{ 'dock-bottom': store.thumbDockSlot === 'bottom' }"
             :axis="store.thumbDockSlot === 'bottom' ? 'x' : 'y'">
             <div class="header">
-                <DockHandle class="app-name" label="EHUNTER" :aria-label="'EHUNTER Dock Handle'" @drag-start="onDockDragStart" />
+                <DockHandle class="app-name" label="EHUNTER" :aria-label="i18n.dockHandle" @drag-start="onDockDragStart" @dock-step="onDockStep" />
             </div>
             <div class="indicator"></div>
-            <div class="thumb-container" @click="select(i)" v-for="(item, i) of volThumbs" :key="item.id" ref="thumbContainers">
-                <div class="thumb-stage">
+            <button
+                type="button"
+                class="thumb-container"
+                :aria-label="i18n.paginationPageLabel.replace('{n}', String(computedVolFirstIndexNum + Number(i) + 1))"
+                :aria-current="i === activeThumbIndex ? 'page' : undefined"
+                @click="select(i)" v-for="(item, i) of volThumbs" :key="item.id" ref="thumbContainers">
+                <span class="thumb-stage">
                     <ThumbView class="thumb" :thumb-info="item" />
-                    <div class="hover-mask"></div>
-                    <div class="index">{{ computedVolFirstIndexNum + Number(i) + 1 }}</div>
-                </div>
-            </div>
+                    <span class="hover-mask" aria-hidden="true"></span>
+                    <span class="index" aria-hidden="true">{{ computedVolFirstIndexNum + Number(i) + 1 }}</span>
+                </span>
+            </button>
         </AwesomeScrollView>
         <button
             type="button"
@@ -46,7 +51,7 @@ import {
     thumbVerticalItemGap,
     thumbVerticalItemPaddingX,
 } from '../model/layout'
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted, nextTick } from 'vue'
 import { i18n } from '../store/i18n'
 import ExpandIcon from '../assets/svg/expand.svg?component'
 import ThumbView from './ThumbView.vue'
@@ -55,6 +60,17 @@ const isDockBottom = computed(() => store.thumbDockSlot === 'bottom')
 const computedVolFirstIndexNum = computed(() => Number(computedVolFirstIndex.value))
 const activeThumbIndex = computed(() => {
     return Math.max(0, store.curViewIndex - computedVolFirstIndexNum.value)
+})
+
+/**
+ * 缩略图面板的实际可见性，必须与 ReaderView.showThumb / DockWorkspace 的 v-show 保持一致。
+ * 面板隐藏时是 display:none，此时 offsetTop/offsetLeft 全为 0，滚动定位无效。
+ */
+const dockVisible = computed(() => {
+    if (!store.thumbInfos.length) {
+        return false
+    }
+    return store.readingMode === 0 ? store.showThumbView : store.showBookThumbView
 })
 
 const sideHeaderFontSize = computed(() => {
@@ -116,6 +132,13 @@ function onDockDragStart(payload: GestureStartPayload) {
     emit('dock-drag-start', payload)
 }
 
+function onDockStep(delta: number) {
+    const order = ['left', 'right', 'bottom'] as const
+    const current = Math.max(0, order.indexOf(store.thumbDockSlot as 'left' | 'right' | 'bottom'))
+    const next = order[(current + delta + order.length) % order.length]
+    storeAction.setThumbDockSlot(next)
+}
+
 function onClickExpand() {
     emit('open-thumb-expand')
 }
@@ -152,6 +175,36 @@ watch(() => store.curViewIndex, (newVal) => {
         }
         scrollToActiveThumb(newVal - computedVolFirstIndex.value)
     }
+})
+
+function waitTwoAnimationFrames() {
+    return new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    })
+}
+
+/**
+ * 面板从 display:none 恢复显示后，浏览器会把滚动位置清零或还原到错误位置；
+ * 隐藏期间跨卷导航时，上面的 cur watcher 因 offsetTop/offsetLeft 全为 0 也无法定位。
+ * 因此在重新可见、布局恢复后，按当前页对应的缩略图重新滚动一次。
+ */
+async function repositionAfterVisible() {
+    await nextTick()
+    await waitTwoAnimationFrames()
+    scrollToActiveThumb(activeThumbIndex.value)
+}
+
+watch(dockVisible, (visible) => {
+    if (visible) {
+        void repositionAfterVisible()
+    }
+})
+
+onMounted(() => {
+    // 挂载时若已恢复到非首页进度，也定位到当前缩略图（正常首屏为第 0 个，滚动无副作用）
+    void nextTick()
+        .then(() => waitTwoAnimationFrames())
+        .then(() => scrollToActiveThumb(activeThumbIndex.value))
 })
 </script>
 
@@ -206,6 +259,10 @@ watch(() => store.curViewIndex, (newVal) => {
             width: 100%;
             padding: 3px 0;
             margin: 0;
+            border: 0;
+            background: transparent;
+            color: inherit;
+            font: inherit;
             height: v-bind('thumbContainerHeight+"px"');
             flex-shrink: 0;
             text-align: center;
@@ -214,7 +271,8 @@ watch(() => store.curViewIndex, (newVal) => {
             justify-content: center;
             box-sizing: border-box;
             overflow: hidden;
-            transition: all 0.1s ease;
+            cursor: pointer;
+            transition: background-color 0.1s ease;
 
                 > .thumb-stage {
                     position: relative;
@@ -224,12 +282,12 @@ watch(() => store.curViewIndex, (newVal) => {
                     flex-direction: column;
                     align-items: center;
                     justify-content: center;
-                    transition: all 0.2s ease;
+                    transition: transform 0.2s ease;
 
                     > .thumb {
                         width: 100%;
                         height: 100%;
-                        transition: all 0.5s ease;
+                        transition: opacity 0.5s ease;
                     }
 
                     > .index {
@@ -245,7 +303,7 @@ watch(() => store.curViewIndex, (newVal) => {
                         z-index: 20;
                         user-select: none;
                         cursor: default;
-                        transition: all 0.2s ease;
+                        transition: font-size 0.2s ease, color 0.2s ease;
                     }
                 }
 
@@ -299,7 +357,7 @@ watch(() => store.curViewIndex, (newVal) => {
             border-left: 3px solid rgba(white, 0.4);
             border-right: 3px solid rgba(white, 0.4);
             background: rgba(black, 0.4);
-            transition: all 0.5s ease;
+            transition: transform 0.5s ease, top 0.5s ease, left 0.5s ease;
             // z-index: 10;
             pointer-events: none;
             top: v-bind('indicatorOffset+"px"');
@@ -322,9 +380,16 @@ watch(() => store.curViewIndex, (newVal) => {
         color: rgba(255, 255, 255, 0.92);
         width: 32px;
         height: 32px;
+        padding: 0;
         cursor: pointer;
         opacity: 0.78;
-        transition: all 0.2s ease;
+        transition: opacity 0.2s ease, background-color 0.2s ease;
+
+        &::before {
+            content: '';
+            position: absolute;
+            inset: -6px;
+        }
 
         > .expand-icon {
             width: 16px;

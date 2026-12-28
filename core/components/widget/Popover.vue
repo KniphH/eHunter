@@ -1,18 +1,23 @@
 <template>
     <Transition name="slide-fade">
-        <div ref="popoverRef" class="popover" v-if="active" :style="mergedStyle" @click.stop="">
+        <div ref="popoverRef" class="popover" v-if="active" :style="mergedStyle" :data-modal-ignore="true" @click.stop="">
                 <slot></slot>
         </div>
     </Transition>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch, type CSSProperties } from 'vue'
+import { hasOpenModal } from '../../utils/modalManager'
 
 const props = defineProps({
   active: Boolean,
   customStyle: Object,
   isCloseToRight: Boolean,
+  // 弹窗内部又 teleport 出一个模态对话框（如 PopSlider 的校验错误提示）时，
+  // 该对话框在 DOM 上位于 popoverRef 之外，点它会被误判成「点了外面」而关掉 popover。
+  // 对话框打开期间置 true，临时挂起外部点击关闭。
+  ignoreOuterClick: Boolean,
 })
 
 const emit = defineEmits(['close'])
@@ -20,12 +25,29 @@ const emit = defineEmits(['close'])
 const popoverRef = ref<HTMLElement | null>(null)
 const offsetX = ref(0)
 const offsetY = ref(0)
+const anchorLeft = ref(0)
+const anchorTop = ref(0)
 
-const mergedStyle = computed(() => {
+function marginValue(style: Record<string, any> | undefined, key: string): number {
+    const raw = style?.[key]
+    if (typeof raw === 'number') return raw
+    const parsed = parseFloat(String(raw || '0'))
+    return Number.isFinite(parsed) ? parsed : 0
+}
+
+const mergedStyle = computed<CSSProperties>(() => {
+    const custom = { ...(props.customStyle || {}) } as Record<string, any>
+    const marginLeft = marginValue(custom, 'margin-left')
+    const marginTop = marginValue(custom, 'margin-top')
+    delete custom['margin-left']
+    delete custom['margin-top']
     return {
-        ...(props.customStyle || {}),
-        transform: `translate(${offsetX.value}px, ${offsetY.value}px)`,
-    }
+        ...custom,
+        position: 'fixed',
+        left: `${anchorLeft.value}px`,
+        top: `${anchorTop.value}px`,
+        transform: `translate(${offsetX.value + marginLeft}px, ${offsetY.value + marginTop}px)`,
+    } as CSSProperties
 })
 
 function adjustToViewport() {
@@ -33,30 +55,14 @@ function adjustToViewport() {
     if (!elem) {
         return
     }
-    const getBoundaryRect = (): DOMRect => {
-        let current: HTMLElement | null = elem.parentElement
-        while (current && current !== document.body) {
-            const style = window.getComputedStyle(current)
-            const hasClipX = style.overflowX !== 'visible'
-            const hasClipY = style.overflowY !== 'visible'
-            const hasClip = style.overflow !== 'visible' || hasClipX || hasClipY
-            if (hasClip) {
-                return current.getBoundingClientRect()
-            }
-            current = current.parentElement
-        }
-        return new DOMRect(0, 0, window.innerWidth, window.innerHeight)
-    }
-
     const rect = elem.getBoundingClientRect()
-    const boundary = getBoundaryRect()
     const gap = 8
     let dx = 0
     let dy = 0
-    const maxRight = Math.min(window.innerWidth, boundary.right) - gap
-    const minLeft = Math.max(0, boundary.left) + gap
-    const maxBottom = Math.min(window.innerHeight, boundary.bottom) - gap
-    const minTop = Math.max(0, boundary.top) + gap
+    const maxRight = window.innerWidth - gap
+    const minLeft = gap
+    const maxBottom = (window.visualViewport?.height || window.innerHeight) - gap
+    const minTop = gap
 
     if (rect.right > maxRight) {
         dx = maxRight - rect.right
@@ -75,6 +81,9 @@ function adjustToViewport() {
 }
 
 function handleOuterClick(e: Event) {
+    if (props.ignoreOuterClick) {
+        return
+    }
     /*
      * 判断"点在内部"必须走 composedPath，不能只看 e.target。
      *
@@ -111,10 +120,32 @@ function stopOuterClickWatch(): void {
 // document 上的监听会连着已卸载的实例一起残留，后续每次点击都白跑一遍。
 onBeforeUnmount(stopOuterClickWatch)
 
+function handleEscape(e: KeyboardEvent): void {
+    if (e.key === 'Escape') {
+        // 模态弹窗打开时由模态栈优先处理 Esc（例如 PopSlider 的校验错误弹窗），
+        // 避免连带关闭下层 popover。
+        if (hasOpenModal()) {
+            return
+        }
+        e.stopPropagation()
+        emit('close')
+    }
+}
+
 watch(() => props.active, async (newVal, oldVal) => {
     if (newVal) {
         offsetX.value = 0
         offsetY.value = 0
+        window.addEventListener('keydown', handleEscape, true)
+        await nextTick()
+        const anchor = popoverRef.value?.parentElement
+        if (anchor) {
+            const rect = anchor.getBoundingClientRect()
+            anchorLeft.value = rect.left
+            anchorTop.value = rect.bottom
+        }
+        // 先让 fixed 的 left/top 落到 DOM，再量实际尺寸做视口夹取，
+        // 否则读到的是旧位置，移动端右侧/底部菜单会直接溢出屏幕。
         await nextTick()
         adjustToViewport()
         timer = window.setTimeout(() => {
@@ -131,21 +162,24 @@ watch(() => props.active, async (newVal, oldVal) => {
         }, 100);
     }
     if (oldVal) {
+        window.removeEventListener('keydown', handleEscape, true)
         stopOuterClickWatch()
     }
 })
+onBeforeUnmount(() => window.removeEventListener('keydown', handleEscape, true))
 </script>
 
 <style lang="scss" scoped>
 .popover {
-    position: absolute;
-    top: 100%;
+    position: fixed;
+    top: 0;
     left: 0;
-    background: white;
-    border-radius: 2px;
-    color: black;
-    box-shadow: 1px 1px 5px 1px rgba(0, 0, 0, 0.1);
-    transition: all 0.3s ease;
-    z-index: 1;
+    background: var(--eh-color-surface, #fff);
+    border-radius: var(--eh-radius-sm, 6px);
+    color: var(--eh-color-text, #1d2b3f);
+    box-shadow: var(--eh-shadow-md);
+    transition: opacity var(--eh-duration-normal, 200ms) ease;
+    z-index: var(--eh-z-dropdown, 300);
+    max-width: calc(100vw - 24px);
 }
 </style>

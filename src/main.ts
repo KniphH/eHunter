@@ -4,7 +4,7 @@ import { superResolutionService } from '../core/service/SuperResolutionService'
 import TestApp from '../core/TestApp.vue'
 import LoadingView from '../core/components/LoadingView.vue'
 import '../core/style/_normalize.scss'
-import { NameAlbumService } from '../core/service/AlbumService'
+import { NameAlbumService, type AlbumService } from '../core/service/AlbumService'
 import { init as initAlbumStore, store } from '../core/store/app'
 import { detectPlatform } from './platform/detector'
 import { createPlatformService } from './platform/factory'
@@ -48,6 +48,14 @@ let viewportAdjusted = false
 let mountedPlatform: Platform | null = null
 /** 「打开本地文件夹」选中的那个 service，Platform.LOCAL 时用它替代网络实现 */
 let pendingLocalService: LocalFolderAlbumService | null = null
+/**
+ * 当前挂载着的平台服务。
+ *
+ * 以前没有任何地方持有它，`JmAlbumServiceImpl.dispose()` 因此成了死代码：
+ * 关掉阅读器或切到另一个作品后，它还原出来的 blob URL 一直没人 revoke，
+ * 要等整个页面卸载才释放。stopEHunter 里靠这个引用补上回收。
+ */
+let activeAlbumService: AlbumService | null = null
 // Incremented every time an artwork load starts. Only the newest load may apply its result
 // to the store — the initial fetch is async, so without this a slow first artwork could
 // finish AFTER a newer one and overwrite the reader with the wrong (older) artwork.
@@ -254,6 +262,7 @@ const ensureMounted = (platform: Platform): HTMLElement => {
             const albumService = platform === Platform.LOCAL && pendingLocalService
               ? pendingLocalService
               : createPlatformService(platform)
+            activeAlbumService = albumService
             app.provide(NameAlbumService, albumService)
             await initializeWithTimeout(albumService, platform)
             // Apply only when no newer load has started: the initial fetch is async, so if
@@ -296,21 +305,14 @@ const ensureMounted = (platform: Platform): HTMLElement => {
           }
         }
 
-        return {
-          isLoading,
-          error,
-          handleClose
-        }
-      },
-      render() {
-        return h(LoadingView, {
-          isLoading: this.isLoading,
-          error: this.error,
-          onClose: this.handleClose
+        return () => h(LoadingView, {
+          isLoading: isLoading.value,
+          error: error.value,
+          onClose: handleClose
         }, {
           default: () => h(TestApp)
         })
-      }
+      },
     })
 
     // 建立 shadow 边界并把样式与挂载点放进去
@@ -515,6 +517,17 @@ const closeEHunter = (): void => {
  * album data is refreshed on every call.
  */
 function stopEHunter(): void {
+  /*
+   * 平台服务自己产出的 blob（JM 还原后的图）在这里回收。
+   *
+   * 顺序注意：本地文件夹那个 service 既是 pendingLocalService 也可能是
+   * activeAlbumService，它下面有专门的 dispose，这里先比一下别重了。
+   */
+  if (activeAlbumService && activeAlbumService !== pendingLocalService) {
+    activeAlbumService.dispose?.()
+  }
+  activeAlbumService = null
+
   // 本地文件夹的图片是 blob 地址，切走后必须释放，否则选过大文件夹会一直占内存
   if (pendingLocalService) {
     pendingLocalService.dispose()
@@ -663,8 +676,21 @@ function installSpaNavigationWatcher(): void {
   wrap('replaceState')
   window.addEventListener('popstate', onUrlMaybeChanged)
   window.addEventListener('hashchange', onUrlMaybeChanged)
-  // Fallback poll: catches any navigation we don't intercept (framework-specific routing, etc.)
-  window.setInterval(onUrlMaybeChanged, 400)
+  /*
+   * 不再用 400ms 轮询兜底。
+   *
+   * 空闲时它每 400ms 醒一次（4 秒约 10 次回调），而 Pixiv/Next.js 这类 SPA
+   * 的路由切换全部走上面四个事件，轮询纯属空转。改成零空闲开销的事件补漏：
+   *   - pageshow：BFCache 恢复或前进/后退恢复时，URL 可能已经变了；
+   *   - visibilitychange：标签页重新可见时补查一次（后台期间发生的导航）。
+   * 极端情况下真有不触发任何事件的路由 API，整页跳转后脚本会重新执行，仍能兜底。
+   */
+  window.addEventListener('pageshow', onUrlMaybeChanged)
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      onUrlMaybeChanged()
+    }
+  })
 }
 
 /**

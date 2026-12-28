@@ -44,6 +44,32 @@ function encodeUrl(url) {
     return url.replace(/[{}]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
 }
 
+/**
+ * 链接/图片地址的 scheme 白名单。
+ *
+ * 渲染结果会经 v-html 插入 DOM；只做 HTML 转义挡不住 `javascript:` 这类
+ * 会执行的伪协议（例如远程更新公告里被注入 `[点我](javascript:...)`）。
+ * 相对地址（无 scheme）放行，图片额外允许常见位图 data URL。
+ */
+function getUrlScheme(url) {
+    const normalized = String(url || '').trim().replace(/[\u0000-\u0020\u007f]+/g, '').toLowerCase()
+    const match = normalized.match(/^([a-z][a-z0-9+.-]*):/)
+    return match ? match[1] : ''
+}
+
+function isSafeLinkUrl(url) {
+    const scheme = getUrlScheme(url)
+    return !scheme || scheme === 'http' || scheme === 'https' || scheme === 'mailto'
+}
+
+function isSafeImageUrl(url) {
+    const scheme = getUrlScheme(url)
+    if (!scheme || scheme === 'http' || scheme === 'https') {
+        return true
+    }
+    return scheme === 'data' && /^data:image\/(png|jpe?g|gif|webp|avif|bmp);/i.test(String(url || '').trim())
+}
+
 function renderInline(raw) {
     const { text, saved } = protectEscapes(String(raw || ''))
     let out = escapeHtml(text)
@@ -52,9 +78,9 @@ function renderInline(raw) {
     out = out.replace(/`([^`]+)`/g, (_, code) => `<code>${code}</code>`)
     // 图片必须在链接前面，否则 ![alt](url) 会被链接规则吃掉一半
     out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) =>
-        `<img src="${encodeUrl(url)}" alt="${alt}">`)
+        isSafeImageUrl(url) ? `<img src="${encodeUrl(url)}" alt="${alt}">` : alt)
     out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) =>
-        `<a href="${encodeUrl(url)}" target="_blank">${label}</a>`)
+        isSafeLinkUrl(url) ? `<a href="${encodeUrl(url)}" target="_blank">${label}</a>` : label)
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
 
     return restoreEscapes(out, saved)

@@ -25,6 +25,16 @@ export const shell: Record<string, { cn: string, en: string, jp: string }> = {
         en: 'Resize panel',
         jp: 'パネルサイズ調整'
     },
+    resizePanelHint: {
+        cn: '拖动或使用方向键调整面板尺寸',
+        en: 'Drag or use arrow keys to resize the panel',
+        jp: 'ドラッグまたは矢印キーでパネルサイズを調整'
+    },
+    dockHandle: {
+        cn: '缩略图停靠栏，拖动或使用方向键切换停靠位置',
+        en: 'Thumbnail dock handle. Drag or use arrow keys to change dock position',
+        jp: 'サムネイルドック。ドラッグまたは矢印キーで位置を変更'
+    },
     closeEHunter: {
         cn: '关闭eHunter',
         en: 'Close eHunter',

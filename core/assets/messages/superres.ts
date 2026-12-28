@@ -90,6 +90,16 @@ export const superres: Record<string, { cn: string, en: string, jp: string }> = 
         en: 'Clear',
         jp: 'クリア'
     },
+    superResolutionClearConfirm: {
+        cn: '确定清除全部超分 shader？',
+        en: 'Clear all super-resolution shaders?',
+        jp: 'すべての超解像シェーダーをクリアしますか？'
+    },
+    superResolutionClearCancel: {
+        cn: '取消',
+        en: 'Cancel',
+        jp: 'キャンセル'
+    },
     superResolutionCacheInfo: {
         cn: '已缓存',
         en: 'Cached',
@@ -129,5 +139,20 @@ export const superres: Record<string, { cn: string, en: string, jp: string }> = 
         cn: '当前页往后提前算几页。越远越靠后算，翻出这个范围会自动丢掉，避免白占显卡',
         en: 'How many pages ahead to super-resolve. Farther pages are queued later and dropped once you move past the window',
         jp: '現在のページから何ページ先まで先に処理するか。遠いページは後回しになり、範囲外に出ると破棄される'
+    },
+    superResolutionShaderParseFailed: {
+        cn: '解析失败：{{reason}}',
+        en: 'Parse failed: {{reason}}',
+        jp: '解析失敗：{{reason}}'
+    },
+    superResolutionShaderNoPass: {
+        cn: '没有解析到任何 pass，请确认选的是 Anime4K v4 的 .glsl 文件',
+        en: 'No passes were parsed. Make sure you selected Anime4K v4 .glsl files.',
+        jp: 'パスが1つも解析されませんでした。Anime4K v4 の .glsl ファイルを選択してください。'
+    },
+    superResolutionShaderUnsupported: {
+        cn: '包含 {{count}} 个 COMPONENTS={{components}} 的 pass（亮度分离类滤镜），暂不支持。请改用 Restore_CNN_* / Upscale_CNN_x2_* / Restore_GAN_* 这类 4 通道滤镜',
+        en: '{{count}} pass(es) with COMPONENTS={{components}} (luma-separation filters) are not supported yet. Use 4-channel filters such as Restore_CNN_* / Upscale_CNN_x2_* / Restore_GAN_*.',
+        jp: 'COMPONENTS={{components}} のパスが {{count}} 個含まれています（輝度分離系フィルター）。現在サポートされていません。Restore_CNN_* / Upscale_CNN_x2_* / Restore_GAN_* などの4チャンネルフィルターを使用してください。'
     },
 }

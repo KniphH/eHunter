@@ -1,4 +1,4 @@
-import { i18n } from './i18n'
+import { lang } from './i18n'
 import { store, storeAction, settingConf, settingFieldMap, dialogSettingFieldIds } from './app'
 
 export function getFieldValue(id: string): any {
@@ -23,7 +23,7 @@ export function getFieldValue(id: string): any {
         case 'wheelSensitivity': return store.wheelSensitivity
         case 'magnifierZoom': return store.magnifierZoom
         case 'magnifierAreaSize': return store.magnifierAreaSize
-        case 'lang': return i18n.value.lang
+        case 'lang': return lang.value
         case 'autoRetryByOtherSource': return store.autoRetryByOtherSource
         case 'superResEnabled': return store.superResEnabled
         case 'superResEncode': return store.superResEncode

@@ -42,6 +42,11 @@ export interface SuperResResult {
     sourceWidth: number
     sourceHeight: number
     params: number
+    /**
+     * 因输入像素过大降级跳过的 pass 数（放大 pass 及其依赖 pass）。
+     * 正常渲染为 0。
+     */
+    skippedPasses: number
     costMs: number
     /** 输出图片的字节数（编码之后），状态浮层用它算体积变化 */
     bytes: number
@@ -77,6 +82,12 @@ interface TextureSlot {
     h: number
     /** 这张纹理是管线中间产物（RGBA16F 空纹理），可以回收进池；源图纹理不行 */
     reusable: boolean
+    /**
+     * 是否为直接上传的原始源图（MAIN 入口）。
+     * 只有它在采样时需要做 Y 翻转（上传时按“不翻转”处理）；
+     * 后续 pass 存进 MAIN 的是 FBO 中间纹理，方向已是 GL 约定，不能再翻。
+     */
+    source: boolean
 }
 
 const STORAGE_KEY = 'ehunter_superres_shaders_v1'
@@ -100,7 +111,7 @@ export function setSuperResCacheLimit(value: number): void {
 
 /** 失败后多久允许重试。网络抖动、临时超时不该让这一页永久失去超分 */
 /**
- * 允许超分的最大输入像素数。
+ * 允许「完整链 + 放大 pass」自由执行的输入像素门槛。
  *
  * x2 之后纹理是 RGBA16F：每通道 16 bit，RGBA 共 64 bit = **每像素 8 字节**。
  *   1280×960  → x2 后 492 万像素 → 单片 39MB，3~4 片约 120~160MB（小图，实测流畅）
@@ -109,9 +120,23 @@ export function setSuperResCacheLimit(value: number): void {
  *   4000×6000 → x2 后 9600 万像素 → 单片 768MB，3~4 片 2GB 以上（必然崩溃）
  *
  * 用户实测：分辨率一旦过高，不是「慢」，是整机卡死。
- * 所以门槛必须保守——宁可不超分，也不能把浏览器顶死。
+ * 因此输入超过这个门槛后不再跑放大 pass，但会降级执行 Restore/去噪/锐化等
+ * 非放大 pass（输出尺寸不增加），而不是把整条链直接放弃。
  */
 const MAX_SUPERRES_INPUT_PIXELS = 5_000_000
+
+/**
+ * 同尺寸降级处理的绝对安全上限（像素）。
+ *
+ * 降级后不再放大，但输入本身仍要上传 RGBA8 源纹理并做同尺寸 RGBA16F 渲染：
+ * 每像素 8 字节，12,000,000 像素（如 3000×4000 的扫描页）单张 RGBA16F 约 96MB，
+ * 源纹理 / 输出 canvas 各约 48MB；两个 worker 并发时峰值约 350~500MB，
+ * 低于旧实现中 2000×3000 ×2（24MP，单片 192MB、3~4 片 580~770MB）
+ * 已被实测判定为「危险」的水平。再往上（例如 16MP 对应单片 128MB）
+ * 纹理池与编码临时缓冲会把风险推回旧阈值之上，因此把 12MP 作为硬上限：
+ * 覆盖常见 3000×4000 扫描页，超过则仍按输入过大永久跳过。
+ */
+const MAX_SUPERRES_SAFE_INPUT_PIXELS = 12_000_000
 
 
 
@@ -270,39 +295,74 @@ export function parseShaderFileTexts(fileTexts: string[]): ShaderPass[] {
 }
 
 /** 尺寸指令是 RPN 后缀式：`conv2d_last_tf.w 2 *` */
-export function evalSizeExpression(
-    expression: string | null,
-    sizes: Record<string, { w: number, h: number }>,
-    fallback: number,
-): number {
-    if (!expression) {
-        return fallback
+type SizeExprToken =
+    | { kind: 'number', value: number }
+    | { kind: 'ref', name: string, axis: 'w' | 'h', text: string }
+    | { kind: 'op', text: string }
+
+interface CompiledSizeExpression {
+    raw: string
+    tokens: SizeExprToken[]
+}
+
+/**
+ * 同一串尺寸表达式在每页每个 pass 都会求值一次，而 split + 逐 token 正则是纯静态开销。
+ * 按表达式文本缓存编译结果，避免每页重复切词与正则匹配。
+ * 表达式全部来自用户 shader 文件，数量有限，缓存不会无限增长。
+ */
+const sizeExpressionCache = new Map<string, CompiledSizeExpression>()
+
+function compileSizeExpression(expression: string): CompiledSizeExpression {
+    const cached = sizeExpressionCache.get(expression)
+    if (cached) {
+        return cached
     }
-    const tokens = expression.trim().split(/\s+/)
+    const tokens: SizeExprToken[] = []
+    for (const token of expression.trim().split(/\s+/)) {
+        if (/^-?\d+(\.\d+)?$/.test(token)) {
+            tokens.push({ kind: 'number', value: parseFloat(token) })
+            continue
+        }
+        const sizeRef = token.match(/^([A-Za-z_]\w*)\.(w|h)$/)
+        if (sizeRef) {
+            tokens.push({ kind: 'ref', name: sizeRef[1], axis: sizeRef[2] as 'w' | 'h', text: token })
+            continue
+        }
+        // 运算符延迟到求值期再校验，保持与旧实现相同的抛错时机与错误文案
+        tokens.push({ kind: 'op', text: token })
+    }
+    const compiled: CompiledSizeExpression = { raw: expression, tokens }
+    sizeExpressionCache.set(expression, compiled)
+    return compiled
+}
+
+function evalCompiledSizeExpression(
+    compiled: CompiledSizeExpression,
+    sizes: Record<string, { w: number, h: number }>,
+): number {
     const stack: number[] = []
     const binary = (fn: (a: number, b: number) => number) => {
         const b = stack.pop()
         const a = stack.pop()
         if (a === undefined || b === undefined) {
-            throw new Error(`size expr operand underflow: ${expression}`)
+            throw new Error(`size expr operand underflow: ${compiled.raw}`)
         }
         stack.push(fn(a, b))
     }
-    for (const token of tokens) {
-        if (/^-?\d+(\.\d+)?$/.test(token)) {
-            stack.push(parseFloat(token))
+    for (const token of compiled.tokens) {
+        if (token.kind === 'number') {
+            stack.push(token.value)
             continue
         }
-        const sizeRef = token.match(/^([A-Za-z_]\w*)\.(w|h)$/)
-        if (sizeRef) {
-            const slot = sizes[sizeRef[1]]
+        if (token.kind === 'ref') {
+            const slot = sizes[token.name]
             if (!slot) {
-                throw new Error(`size expr references unknown texture: ${token}`)
+                throw new Error(`size expr references unknown texture: ${token.text}`)
             }
-            stack.push(sizeRef[2] === 'w' ? slot.w : slot.h)
+            stack.push(token.axis === 'w' ? slot.w : slot.h)
             continue
         }
-        switch (token) {
+        switch (token.text) {
             case '*': binary((a, b) => a * b); break
             case '/': binary((a, b) => a / b); break
             case '+': binary((a, b) => a + b); break
@@ -313,28 +373,212 @@ export function evalSizeExpression(
             case '<=': binary((a, b) => a <= b ? 1 : 0); break
             case '==': binary((a, b) => a === b ? 1 : 0); break
             case '!=': binary((a, b) => a !== b ? 1 : 0); break
-            default: throw new Error(`size expr unknown token: ${token}`)
+            default: throw new Error(`size expr unknown token: ${token.text}`)
         }
     }
     const value = stack.pop()
     if (value === undefined) {
-        throw new Error(`size expr empty result: ${expression}`)
+        throw new Error(`size expr empty result: ${compiled.raw}`)
     }
     return Math.max(1, Math.round(value))
+}
+
+export function evalSizeExpression(
+    expression: string | null,
+    sizes: Record<string, { w: number, h: number }>,
+    fallback: number,
+): number {
+    if (!expression) {
+        return fallback
+    }
+    return evalCompiledSizeExpression(compileSizeExpression(expression), sizes)
+}
+
+function sizeExpressionRefs(expression: string | null): string[] {
+    if (!expression) {
+        return []
+    }
+    return compileSizeExpression(expression).tokens
+        .filter((token): token is Extract<SizeExprToken, { kind: 'ref' }> => token.kind === 'ref')
+        .map(token => token.name)
+}
+
+/** 按 pass 顺序模拟尺寸，返回完整链是否会超过单边 maxTextureSize */
+function chainExceedsMaxTextureSize(
+    passes: ShaderPass[],
+    inputWidth: number,
+    inputHeight: number,
+    maxTextureSize: number,
+): boolean {
+    const sizes: Record<string, { w: number, h: number }> = {
+        MAIN: { w: inputWidth, h: inputHeight },
+    }
+    let exceeds = false
+    for (const pass of passes) {
+        const outWidth = evalSizeExpression(pass.width, sizes, sizes.MAIN.w)
+        const outHeight = evalSizeExpression(pass.height, sizes, sizes.MAIN.h)
+        if (outWidth > maxTextureSize || outHeight > maxTextureSize) {
+            exceeds = true
+        }
+        sizes[pass.save] = { w: outWidth, h: outHeight }
+    }
+    return exceeds
+}
+
+export interface SuperResPassPlan {
+    /** 实际应执行的 pass 子序列（元素仍是原 pass 对象，program 缓存可继续命中） */
+    passes: ShaderPass[]
+    /** 是否触发了「输入过大」降级路径（输入像素超阈值，或实际 pass 输出超纹理上限） */
+    degraded: boolean
+    /** 跳过的 pass 总数（放大 pass + 因依赖缺失而跳过的 pass） */
+    skipped: number
+    skippedUpscale: number
+    skippedDependent: number
+}
+
+/**
+ * 根据输入尺寸规划 pass 链。
+ *
+ * 正常输入（≤5MP 且按实际表达式模拟不会超过 maxTextureSize）原样返回全部 pass。
+ * 触发过大条件后，按顺序模拟尺寸：
+ *  - 跳过输出宽/高或像素量大于当前输入（含放大倍率表达式）的 pass；
+ *  - 后续 pass 若 bind 的纹理、或尺寸表达式引用的纹理只来自被跳过的 pass，也一并跳过；
+ *  - 保留 Restore / 锐化 / 去噪 / 缩小等非放大 pass 继续执行。
+ * 调用方若拿到空的 passes，则说明链里只剩放大 pass，按输入过大永久失败处理。
+ */
+export function planSuperResPasses(
+    passes: ShaderPass[],
+    inputWidth: number,
+    inputHeight: number,
+    maxTextureSize: number,
+): SuperResPassPlan {
+    const inputPixels = inputWidth * inputHeight
+    let oversized = inputPixels > MAX_SUPERRES_INPUT_PIXELS
+    if (!oversized) {
+        oversized = chainExceedsMaxTextureSize(passes, inputWidth, inputHeight, maxTextureSize)
+    }
+    if (!oversized) {
+        return {
+            passes,
+            degraded: false,
+            skipped: 0,
+            skippedUpscale: 0,
+            skippedDependent: 0,
+        }
+    }
+
+    const sizes: Record<string, { w: number, h: number }> = {
+        MAIN: { w: inputWidth, h: inputHeight },
+    }
+    const available = new Set<string>(['MAIN'])
+    const skippedSaves = new Set<string>()
+    const kept: ShaderPass[] = []
+    let skippedUpscale = 0
+    let skippedDependent = 0
+
+    const skipDependent = (pass: ShaderPass) => {
+        skippedDependent++
+        if (pass.save) {
+            skippedSaves.add(pass.save)
+        }
+    }
+
+    for (let i = 0; i < passes.length; i++) {
+        const pass = passes[i]
+        const missingBind = pass.binds.find(name => !available.has(name))
+        if (missingBind) {
+            if (skippedSaves.has(missingBind)) {
+                skipDependent(pass)
+                continue
+            }
+            // 不是被过滤掉的产物：保留原实现的报错语义
+            throw new Error(`pass ${i + 1} binds unknown texture: ${missingBind}`)
+        }
+        const refs = [
+            ...sizeExpressionRefs(pass.width),
+            ...sizeExpressionRefs(pass.height),
+        ]
+        const missingRef = refs.find(name => !available.has(name))
+        if (missingRef) {
+            if (skippedSaves.has(missingRef)) {
+                skipDependent(pass)
+                continue
+            }
+            // 让 evalSizeExpression 抛出与 runPasses 一致的错误
+            evalSizeExpression(pass.width, sizes, sizes.MAIN.w)
+        }
+
+        const outWidth = evalSizeExpression(pass.width, sizes, sizes.MAIN.w)
+        const outHeight = evalSizeExpression(pass.height, sizes, sizes.MAIN.h)
+        let boundWidth = inputWidth
+        let boundHeight = inputHeight
+        if (pass.binds.length > 0) {
+            boundWidth = 0
+            boundHeight = 0
+            for (const name of pass.binds) {
+                const slot = sizes[name]
+                if (slot) {
+                    boundWidth = Math.max(boundWidth, slot.w)
+                    boundHeight = Math.max(boundHeight, slot.h)
+                }
+            }
+        }
+        const enlarging = outWidth > boundWidth || outHeight > boundHeight
+            || outWidth * outHeight > boundWidth * boundHeight
+            || outWidth > inputWidth || outHeight > inputHeight
+            || outWidth * outHeight > inputPixels
+        if (enlarging) {
+            skippedUpscale++
+            if (pass.save) {
+                skippedSaves.add(pass.save)
+            }
+            continue
+        }
+
+        kept.push(pass)
+        sizes[pass.save] = { w: outWidth, h: outHeight }
+        available.add(pass.save)
+        skippedSaves.delete(pass.save)
+    }
+
+    return {
+        passes: kept,
+        degraded: true,
+        skipped: skippedUpscale + skippedDependent,
+        skippedUpscale,
+        skippedDependent,
+    }
 }
 
 const VERTEX_SHADER_SOURCE = `#version 300 es
 in vec2 a_pos;
 void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }`
 
+function buildBindHelpers(name: string): string {
+    if (name !== 'MAIN') {
+        return `
+#define ${name}_tex(p) texture(u_${name}, p)
+#define ${name}_texOff(off) texture(u_${name}, gl_FragCoord.xy / u_outSize + vec2(off) / u_${name}_size)
+`
+    }
+    /*
+     * MAIN 采样需要区分两种纹理：
+     *  - 原始源图：上传时按“不翻转”处理（ImageBitmap 走 UNPACK_FLIP_Y 不可靠），
+     *    由 u_MAIN_flip=1 在采样时把 v 坐标镜像，等价于旧实现里先画一张翻转 canvas 再上传；
+     *  - FBO 中间纹理：方向已是 GL 约定，u_MAIN_flip=0，采样坐标保持原样。
+     * 镜像必须同时覆盖 tex 的显式坐标与 texOff 的基坐标/偏移方向，卷积邻域才不会错位。
+     */
+    return `
+#define ${name}_tex(p) texture(u_${name}, vec2((p).x, mix((p).y, 1.0 - (p).y, u_${name}_flip)))
+#define ${name}_texOff(off) texture(u_${name}, vec2(gl_FragCoord.x / u_outSize.x + (vec2(off) / u_${name}_size).x, mix(gl_FragCoord.y / u_outSize.y + (vec2(off) / u_${name}_size).y, 1.0 - (gl_FragCoord.y / u_outSize.y + (vec2(off) / u_${name}_size).y), u_${name}_flip)))
+`
+}
+
 function buildPassFragmentShader(pass: ShaderPass): string {
     const bindDeclarations = pass.binds
         .map(name => `uniform sampler2D u_${name};\nuniform vec2 u_${name}_size;`)
         .join('\n')
-    const bindHelpers = pass.binds.map(name => `
-#define ${name}_tex(p) texture(u_${name}, p)
-#define ${name}_texOff(off) texture(u_${name}, gl_FragCoord.xy / u_outSize + vec2(off) / u_${name}_size)
-`).join('\n')
+    const bindHelpers = pass.binds.map(buildBindHelpers).join('\n')
     const bindMacros = pass.binds.map(name => `#define ${name}_pos (gl_FragCoord.xy / u_outSize)
 #define ${name}_size u_${name}_size
 #define ${name}_pt (1.0 / u_${name}_size)`).join('\n')
@@ -345,12 +589,14 @@ function buildPassFragmentShader(pass: ShaderPass): string {
 #define HOOKED_tex(p) MAIN_tex(p)
 #define HOOKED_texOff(off) MAIN_texOff(off)
 ` : ''
+    const mainFlipUniform = pass.binds.includes('MAIN') ? 'uniform float u_MAIN_flip;\n' : ''
 
     return `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
 uniform vec2 u_outSize;
+${mainFlipUniform}
 ${bindDeclarations}
 out vec4 fragColor;
 ${bindHelpers}
@@ -405,6 +651,22 @@ function linkProgram(gl: WebGL2RenderingContext, vertexSource: string, fragmentS
         throw new Error(`program link failed: ${info}`)
     }
     return program
+}
+
+/**
+ * 每个 pass 的 program 查找键只取决于 binds 与 body（见 buildPassFragmentShader）。
+ * 原来每页每个 pass 都用 `binds.join(',') + body` 现拼一次大字符串（body 可达几十 KB），
+ * 再拿它查 Map；pass 对象在整个 slot 生命周期内不变，键只拼一次并缓存在对象上。
+ * 键的字符串内容与旧实现逐字一致，programCache 的命中/失效语义不变。
+ */
+const passProgramKeyCache = new WeakMap<ShaderPass, string>()
+function getPassProgramKey(pass: ShaderPass): string {
+    let key = passProgramKeyCache.get(pass)
+    if (key === undefined) {
+        key = `${pass.binds.join(',')}|${pass.body}`
+        passProgramKeyCache.set(pass, key)
+    }
+    return key
 }
 
 /**
@@ -575,7 +837,7 @@ class SuperResRenderer {
     }
 
     private getProgram(pass: ShaderPass): CompiledProgram {
-        const key = `${pass.binds.join(',')}|${pass.body}`
+        const key = getPassProgramKey(pass)
         const cached = this.programCache.get(key)
         if (cached) {
             return cached
@@ -596,30 +858,20 @@ class SuperResRenderer {
 
     /**
      * 上传源图。
-     * 先在 2D canvas 里上下翻一次再按"不翻转"上传：实测 Chromium 对 ImageBitmap
-     * 会忽略 UNPACK_FLIP_Y_WEBGL，不翻的话整条管线输出是倒的。
+     * 直接按“不翻转”上传 ImageBitmap：实测 Chromium 对 ImageBitmap 会忽略
+     * UNPACK_FLIP_Y_WEBGL，旧实现于是先在 2D canvas 里上下翻一次再上传，每页都要
+     * 多做一次全尺寸 drawImage 拷贝并额外占用一块全尺寸 canvas 内存。
+     * 翻转改到 shader 采样时按 u_MAIN_flip 完成（见 buildBindHelpers），
+     * 上传的纹理内容与旧实现的翻转 canvas 等价，输出方向保持一致。
      */
     setSource(bitmap: ImageBitmap): void {
-        const gl = this.gl
         const width = bitmap.width
         const height = bitmap.height
         if (width > this.maxTextureSize || height > this.maxTextureSize) {
             throw new Error(`image ${width}x${height} exceeds max texture size ${this.maxTextureSize}`)
         }
-        const flipped = typeof OffscreenCanvas !== 'undefined'
-            ? new OffscreenCanvas(width, height)
-            : Object.assign(document.createElement('canvas'), { width, height })
-        const context = flipped.getContext('2d') as
-            CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null
-        if (!context) {
-            throw new Error('2d context unavailable')
-        }
-        context.translate(0, height)
-        context.scale(1, -1)
-        context.drawImage(bitmap, 0, 0)
-
-        const texture = this.createTexture(width, height, flipped as unknown as TexImageSource)
-        this.textureCache.set('MAIN', { tex: texture, w: width, h: height, reusable: false })
+        const texture = this.createTexture(width, height, bitmap)
+        this.textureCache.set('MAIN', { tex: texture, w: width, h: height, reusable: false, source: true })
         this.sizes = { MAIN: { w: width, h: height } }
     }
 
@@ -650,7 +902,7 @@ class SuperResRenderer {
                 framebuffer = this.getFramebuffer(outTexture)
                 compiled = this.getProgram(pass)
             } catch (error) {
-                this.recycleTexture({ tex: outTexture, w: outWidth, h: outHeight, reusable: true })
+                this.recycleTexture({ tex: outTexture, w: outWidth, h: outHeight, reusable: true, source: false })
                 throw error
             }
             const program = compiled.program
@@ -670,6 +922,10 @@ class SuperResRenderer {
                 gl.bindTexture(gl.TEXTURE_2D, slot.tex)
                 gl.uniform1i(this.getUniform(compiled, `u_${name}`), unit)
                 gl.uniform2f(this.getUniform(compiled, `u_${name}_size`), slot.w, slot.h)
+                if (name === 'MAIN') {
+                    // 只有原始源图需要在采样时翻转；FBO 中间纹理保持 GL 约定方向
+                    gl.uniform1f(this.getUniform(compiled, 'u_MAIN_flip'), slot.source ? 1 : 0)
+                }
             })
 
             gl.drawArrays(gl.TRIANGLES, 0, 3)
@@ -683,6 +939,7 @@ class SuperResRenderer {
                 w: outWidth,
                 h: outHeight,
                 reusable: true,
+                source: false,
             })
             this.sizes[pass.save] = { w: outWidth, h: outHeight }
             if (previous) {
@@ -970,7 +1227,15 @@ class SuperResolutionService {
     /** url → 队列项，用于给已排队的页就地提权，避免重复入队 */
     private queuedByUrl = new Map<string, RenderJob>()
     private jobSeq = 0
-    private draining = false
+    /**
+     * 正在运行的 worker id 集合（id 即 slots 下标，取值 0..RENDER_CONCURRENCY-1）。
+     *
+     * 旧实现用单个 `draining` 布尔 + drain() 启动瞬间按当时 queue.length 定 worker 数：
+     * 首个任务入队时队列长度恒为 1，于是只起 1 个 worker；后续增量入队时 draining 已为
+     * true 直接 return，RENDER_CONCURRENCY=2 在常见的「当前页先入队、相邻页稍后入队」路径
+     * 下永远不生效。改为动态监管：worker 退出时释放 id，队列非空且活跃 worker 不足时补员。
+     */
+    private activeWorkerIds = new Set<number>()
     /**
      * 每个渲染 worker 独占一个 WebGL slot。
      *
@@ -1013,6 +1278,19 @@ class SuperResolutionService {
      * 表现就是「换了算法，画面还是老样子」。
      */
     private generation = 0
+    /**
+     * 当前启用 shader 配置的进程内缓存（读取/规范化/签名/解析结果）。
+     *
+     * 原来每个渲染页的每个 worker 都要 readScriptValue（GM 存储同步读取）+
+     * normalizeShaderFiles + getSignature，slot 重建时还要再 parse 一遍全部 shader。
+     * 同页写入只走 setShaderFiles，那里会把本缓存置空；clearCache 不改变 shader，
+     * 缓存继续有效。签名串仍由同一个 getSignature 生成，槽位缓存语义不变。
+     */
+    private shaderConfigCache: {
+        signature: string
+        files: SuperResShaderFile[]
+        passes: ShaderPass[]
+    } | null = null
 
     getShaderFiles(): SuperResShaderFile[] {
         return readShaderFiles()
@@ -1020,7 +1298,26 @@ class SuperResolutionService {
 
     setShaderFiles(files: SuperResShaderFile[]): void {
         writeShaderFiles(files)
+        this.shaderConfigCache = null
         this.invalidateEverything()
+    }
+
+    /**
+     * 取当前启用的 shader 配置（带缓存）。
+     * 空配置也缓存：无 shader 时每个新 URL 都会进一次 ensureSlot，缓存可避免反复读存储；
+     * 用户在设置里启用/更换算法必然经过 setShaderFiles，缓存会被清掉。
+     */
+    private readShaderConfig(): { signature: string, files: SuperResShaderFile[], passes: ShaderPass[] } {
+        const cached = this.shaderConfigCache
+        if (cached) {
+            return cached
+        }
+        const files = readActiveShaderFiles()
+        const signature = this.getSignature(files)
+        const passes = files.length > 0 ? parseShaderFileTexts(files.map(file => file.text)) : []
+        const config = { signature, files, passes }
+        this.shaderConfigCache = config
+        return config
     }
 
     hasShaders(): boolean {
@@ -1128,9 +1425,11 @@ class SuperResolutionService {
                 // 成功一次就把历史失败清掉，避免浮层一直挂着一个早已解决的错误
                 this.lastFailure = ''
                 this.retryAttempts.delete(sourceUrl)
+                this.failed.delete(sourceUrl)
                 this.clearRetry(sourceUrl)
                 this.permanentFailures.delete(sourceUrl)
-                Logger.logText('SUPERRES', `ok ${result.sourceWidth}x${result.sourceHeight} -> ${result.width}x${result.height}, ${Math.round(result.costMs)}ms, ${result.params} passes`)
+                Logger.logText('SUPERRES', `ok ${result.sourceWidth}x${result.sourceHeight} -> ${result.width}x${result.height}, ${Math.round(result.costMs)}ms, ${result.params} passes`
+                    + (result.skippedPasses > 0 ? ` (skipped ${result.skippedPasses} oversized pass(es))` : ''))
                 return result.url
             })
             .catch((error) => {
@@ -1494,34 +1793,32 @@ class SuperResolutionService {
             }
             this.queue.push(entry)
             this.queuedByUrl.set(url, entry)
-            void this.drain()
+            this.drain()
         })
     }
 
     /**
-     * 启动若干 worker 共同消费队列。
+     * 动态补员：只要队列非空且活跃 worker 数少于 RENDER_CONCURRENCY，就分配一个最小空闲
+     * id 启动新的 worker。worker 退出时在 finally 中释放 id 并在队列仍非空时再次补员，
+     * 因此增量入队（当前页先入队、相邻页稍后入队）也能真正跑满并发。
      *
      * 每个 worker 独立取「当前优先级最高的」任务，所以并发不会打乱优先级：
      * 远处的页永远排在当前页后面，只是不再需要等当前页算完才轮到下一个。
      */
-    private async drain(): Promise<void> {
-        if (this.draining) {
-            return
-        }
-        this.draining = true
-        try {
-            const workers = Math.max(1, Math.min(RENDER_CONCURRENCY, this.queue.length))
-            const loops: Array<Promise<void>> = []
-            for (let workerId = 0; workerId < workers; workerId++) {
-                loops.push(this.workerLoop(workerId))
+    private drain(): void {
+        while (this.queue.length > 0 && this.activeWorkerIds.size < RENDER_CONCURRENCY) {
+            let workerId = 0
+            while (this.activeWorkerIds.has(workerId)) {
+                workerId++
             }
-            await Promise.all(loops)
-        } finally {
-            this.draining = false
-            // worker 全部退出后可能又有新任务进来（比如正好在退出瞬间入队）
-            if (this.queue.length > 0) {
-                void this.drain()
-            }
+            this.activeWorkerIds.add(workerId)
+            void this.workerLoop(workerId).finally(() => {
+                this.activeWorkerIds.delete(workerId)
+                // worker 退出后可能又有新任务进来（比如正好在退出瞬间入队），补员继续消费
+                if (this.queue.length > 0) {
+                    this.drain()
+                }
+            })
         }
     }
 
@@ -1537,18 +1834,18 @@ class SuperResolutionService {
     }
 
     private ensureSlot(workerId = 0): RenderSlot {
-        const files = readActiveShaderFiles()
-        if (files.length === 0) {
+        const config = this.readShaderConfig()
+        if (config.files.length === 0) {
             throw new Error('no_shader_selected')
         }
-        const signature = this.getSignature(files)
+        const signature = config.signature
         const existing = this.slots[workerId]
         if (existing && existing.signature === signature) {
             return existing
         }
         this.releaseSlotAt(workerId)
 
-        const passes = parseShaderFileTexts(files.map(file => file.text))
+        const passes = config.passes
         if (passes.length === 0) {
             throw new Error('no_pass_parsed')
         }
@@ -1640,6 +1937,17 @@ class SuperResolutionService {
         let bitmap: ImageBitmap | null = null
         let blob: Blob | null = null
         /*
+         * 取图与解码分开计时。
+         *
+         * 原来只在解码【之后】打了一个点，`afterFetch` 和 `afterDecode` 是相邻两行，
+         * decodeMs 恒等于 0；而状态浮层的「合计」= decodeMs + gpuMs + encodeMs，
+         * 于是解码那段被整体算进 gpuMs，看起来像「解码 0ms、GPU 特别慢」。
+         * 两条取位图的路径（本地 blob / 页面 <img>）各自的耗时都记在这里，
+         * 四段时间才能真的相加等于 totalMs。
+         */
+        let fetchMs = 0
+        let decodeMs = 0
+        /*
          * 最可靠的一条路：直接读本地 blob 副本。
          *
          * 页面上的 <img> 可能因为各种时序原因还挂着跨域原地址（实测
@@ -1649,21 +1957,26 @@ class SuperResolutionService {
          */
         if (!bitmap && localBlobUrl) {
             try {
+                const readStartedAt = performance.now()
                 const localBlob = await (await fetch(localBlobUrl)).blob()
+                fetchMs += performance.now() - readStartedAt
+                const decodeStartedAt = performance.now()
                 bitmap = await createImageBitmap(localBlob)
+                decodeMs += performance.now() - decodeStartedAt
                 blob = localBlob
             } catch (error) {
                 Logger.logText('SUPERRES', `read local blob failed: ${(error as Error)?.message || error}`)
             }
         }
         /*
-         * 解码前就用 <img> 自带的尺寸预判。
-         * 之前只在 decode 之后才检查，而大图光「解码 + 上传」这一步就足以把内存顶爆，
-         * 根本轮不到后面的检查。
+         * 解码前只用 <img> 自带的尺寸把「绝对上限」挡掉。
+         * 超过 5MP 但仍在硬上限内的图不再直接放弃——后面会读出位图，
+         * 按实际 pass 尺寸跳过放大 pass、保留非放大 pass 降级执行。
+         * 超过硬上限（同尺寸 RGBA16F 也会把显存/内存顶爆）才提前拒绝解码。
          */
         if (imageElement && imageElement.complete && imageElement.naturalWidth > 0) {
             const natural = imageElement.naturalWidth * imageElement.naturalHeight
-            if (natural > MAX_SUPERRES_INPUT_PIXELS) {
+            if (natural > MAX_SUPERRES_SAFE_INPUT_PIXELS) {
                 throw new Error(`superres_input_too_large_${imageElement.naturalWidth}x${imageElement.naturalHeight}`)
             }
         }
@@ -1678,7 +1991,9 @@ class SuperResolutionService {
          */
         if (!bitmap && imageElement && imageElement.complete && imageElement.naturalWidth > 0) {
             try {
+                const decodeStartedAt = performance.now()
                 bitmap = await createImageBitmap(imageElement)
+                decodeMs += performance.now() - decodeStartedAt
             } catch (error) {
                 /*
                  * 读不出像素 = 这张 <img> 还在跨域状态（本地副本没换上）。
@@ -1713,33 +2028,54 @@ class SuperResolutionService {
             )
             throw new Error('superres_local_only')
         }
-        const afterFetch = performance.now()
+        /*
+         * 解码到此结束，后面全是 GPU 与编码。
+         * `gpuMs` 从这一刻起算（中间只有几微秒的尺寸检查，可忽略）。
+         */
         const afterDecode = performance.now()
 
         /*
-         * 超分前先按像素数把关。
-         * 只检查「输入是否超过纹理上限」是不够的——x2 之后的中间纹理才是真正的爆点，
-         * 爆掉时 WebGL 不会报错，只会画出一部分，然后一路把显存拖垮。
-         * 这里主动跳过，并把它算作永久失败（不重试）。
+         * 超大输入不再让整条链直接失败：
+         *  - 输入像素 > 5MP，或按实际 pass 尺寸模拟后任一 pass 输出超过 maxTextureSize，
+         *    进入降级模式，只跳过会放大的 pass（及依赖它们的 pass），继续跑 Restore 等非放大 pass；
+         *  - 链里只剩放大 pass（可执行列表为空）时，仍按输入过大永久失败；
+         *  - 输入本身超过同尺寸处理的绝对安全上限时，同样直接永久失败（不尝试上传/渲染）。
+         * 旧实现用 `bitmap.width * 2 > maxSize` 预判，会误伤本来就没有放大 pass 的链，
+         * 现在改为基于实际 pass 尺寸模拟判断。
          */
-        const inputPixels = bitmap.width * bitmap.height
-        if (inputPixels > MAX_SUPERRES_INPUT_PIXELS) {
-            bitmap.close()
-            throw new Error(`superres_input_too_large_${bitmap.width}x${bitmap.height}`)
-        }
-        if (bitmap.width * 2 > slot.renderer.maxSize || bitmap.height * 2 > slot.renderer.maxSize) {
-            const w = bitmap.width
-            const h = bitmap.height
-            bitmap.close()
-            throw new Error(`superres_input_too_large_${w}x${h}`)
-        }
         try {
-            if (bitmap.width > slot.renderer.maxSize || bitmap.height > slot.renderer.maxSize) {
-                throw new Error(`image_too_large_${bitmap.width}x${bitmap.height}`)
+            const inputWidth = bitmap.width
+            const inputHeight = bitmap.height
+            const inputPixels = inputWidth * inputHeight
+            if (inputPixels > MAX_SUPERRES_SAFE_INPUT_PIXELS) {
+                throw new Error(`superres_input_too_large_${inputWidth}x${inputHeight}`)
             }
+            if (inputWidth > slot.renderer.maxSize || inputHeight > slot.renderer.maxSize) {
+                throw new Error(`image_too_large_${inputWidth}x${inputHeight}`)
+            }
+            const passPlan = planSuperResPasses(
+                slot.passes,
+                inputWidth,
+                inputHeight,
+                slot.renderer.maxSize,
+            )
+            if (passPlan.degraded) {
+                if (passPlan.passes.length === 0) {
+                    // 只有放大 pass 可跑：没有可保留的非放大 pass，按原来的过大跳过处理
+                    throw new Error(`superres_input_too_large_${inputWidth}x${inputHeight}`)
+                }
+                Logger.logText(
+                    'SUPERRES',
+                    `过大(oversized) ${inputWidth}x${inputHeight} (${inputPixels}px): `
+                    + `跳过 ${passPlan.skippedUpscale} 个放大 pass、${passPlan.skippedDependent} 个依赖 pass，`
+                    + `执行 ${passPlan.passes.length} 个 pass`
+                    + ` (total skipped ${passPlan.skipped}, total passes ${slot.passes.length})`,
+                )
+            }
+            const passes = passPlan.passes
             // 上一页的 finally 已经 resetTextures()，这里不必再清一次
             slot.renderer.setSource(bitmap)
-            slot.renderer.runPasses(slot.passes)
+            slot.renderer.runPasses(passes)
             const size = slot.renderer.presentTo(slot.canvas)
             // 首帧会做一次 readPixels 探测，那时 GPU 确实已同步跑完；
             // 之后各页不再回读，GPU 可能还在画，所以 encodeMs 里会混进一部分 GPU 时间。
@@ -1747,15 +2083,17 @@ class SuperResolutionService {
             const afterGpu = performance.now()
             const outBlob = await canvasToBlob(slot.canvas)
             const finishedAt = performance.now()
+            const skippedPasses = passPlan.skipped
             reportRender({
                 url: sourceUrl,
-                sourceWidth: bitmap.width,
-                sourceHeight: bitmap.height,
+                sourceWidth: inputWidth,
+                sourceHeight: inputHeight,
                 width: size.width,
                 height: size.height,
-                passes: slot.passes.length,
-                fetchMs: afterFetch - startedAt,
-                decodeMs: afterDecode - afterFetch,
+                passes: passes.length,
+                skippedPasses,
+                fetchMs,
+                decodeMs,
                 gpuMs: afterGpu - afterDecode,
                 encodeMs: finishedAt - afterGpu,
                 totalMs: finishedAt - startedAt,
@@ -1766,9 +2104,10 @@ class SuperResolutionService {
                 url: URL.createObjectURL(outBlob),
                 width: size.width,
                 height: size.height,
-                sourceWidth: bitmap.width,
-                sourceHeight: bitmap.height,
-                params: slot.passes.length,
+                sourceWidth: inputWidth,
+                sourceHeight: inputHeight,
+                params: passes.length,
+                skippedPasses,
                 costMs: finishedAt - startedAt,
                 bytes: outBlob.size,
                 sourceBytes: blob ? blob.size : 0,

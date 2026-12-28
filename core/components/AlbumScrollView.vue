@@ -1,7 +1,7 @@
 <template>
     <div class="album-scroll-view">
         <div class="preload">
-            <div class="preload-item" v-for="i of computedVolPreloadPageIndexList">
+            <div class="preload-item" v-for="i of computedVolPreloadPageIndexList" :key="i">
                 <PageView :active="true" :index="i" />
             </div>
         </div>
@@ -13,8 +13,9 @@
 
             <div class="page-container" ref="pageContainers" v-for="i of renderedPageIndexList"
                 :key="i"
+                :data-page-index="i"
                 :style="{ 'width': `${store.widthScale}%`, 'padding-bottom': `${store.widthScale * storeAction.getImgPageHeightOfWidth(i)}%`, 'margin': `${store.scrollPageMargin}px auto` }">
-                <PageView :index="i" :active="activePageIndexes.has(i)"/>
+                <PageView v-if="renderedPageViewIndexes.has(i)" :index="i" :active="activePageIndexes.has(i)" :thumb-active="thumbNearIndexes.has(i)"/>
             </div>
 
         </awesome-scroll-view>
@@ -33,6 +34,37 @@ const animationTime = 800
 const scrollPosition = ref(0)
 const scrollView: any = ref(null)
 const pageContainers: any = ref(null)
+
+/**
+ * 外部跳页（缩略图总览 / 分页 / 键盘 / 自动翻页）触发的程序化滚动期间，
+ * 滚动停止回调会按几何位置反推当前页。跨卷深跳时目标卷可能尚未渲染，
+ * 旧逻辑在找不到目标容器时兜底 scrollTo(0) 滚到顶部，停止回调随即把页码
+ * 回写成第 1 页，吞掉这次跳页（store 已更新、视图却停在顶部）。
+ * 用该标记钉住本次程序化滚动的目标页：停止回调以它为准，跳过几何回写。
+ */
+let programmaticJumpIndex: number | null = null
+let programmaticJumpTimer = 0
+
+function armProgrammaticJump(index: number): void {
+    programmaticJumpIndex = index
+    if (programmaticJumpTimer) {
+        window.clearTimeout(programmaticJumpTimer)
+    }
+    // 平滑滚动 animationTime + 停止判定 150ms + 余量；超时自动解除，
+    // 防止滚动因位移不足（diff<0.5 不启动）等极端情况永久屏蔽用户滚动回写。
+    programmaticJumpTimer = window.setTimeout(() => {
+        programmaticJumpIndex = null
+        programmaticJumpTimer = 0
+    }, animationTime + 500)
+}
+
+function disarmProgrammaticJump(): void {
+    programmaticJumpIndex = null
+    if (programmaticJumpTimer) {
+        window.clearTimeout(programmaticJumpTimer)
+        programmaticJumpTimer = 0
+    }
+}
 /**
  * 触屏设备上滚动交给文档（根滚动器），地址栏才会收起。
  * 两套坐标要分别处理：内部滚动用 offsetTop（相对 offsetParent），
@@ -94,43 +126,84 @@ watch(scrollPosition, position => {
     } else {
         index = renderedPageIndexList.value[0] ?? 0
     }
+    if (programmaticJumpIndex !== null) {
+        // 程序化跳页的滚动已停止：以跳页目标为准，不采用几何反推的页码，
+        // 避免跨卷深跳在目标卷未渲染 / 页高估算偏差时被回写成第 1 页。
+        const jumpTarget = programmaticJumpIndex
+        disarmProgrammaticJump()
+        if (jumpTarget !== store.curViewIndex) {
+            storeAction.setCurViewIndex(jumpTarget, updater)
+        }
+        return
+    }
     if (index !== store.curViewIndex) {
         storeAction.setCurViewIndex(index, updater)
     }
 })
 
 async function scrollToCurIndex() {
-    await nextTick()
+    const targetIndex = store.curViewIndex
+    /*
+     * 外部跳页可能落到当前渲染窗口之外的卷（缩略图总览一段 200 页、跨卷深跳、
+     * 快速连按翻页键）。先把目标卷及相邻卷挂进 renderedVolumes，否则
+     * renderedPageIndexList 里找不到目标页，旧逻辑会兜底 scrollTo(0) 滚到顶部，
+     * 随后被停止回调回写成第 1 页。
+     */
+    const volumesChanged = ensureVolumesForIndex(targetIndex)
+    if (volumesChanged) {
+        await nextTick()
+        // 新卷容器刚挂载，再等两帧让 padding-bottom 占位与 offsetTop 稳定后再定位。
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+    } else {
+        await nextTick()
+    }
     if (!pageContainers.value) {
         return
     }
     /*
-     * 下标必须按「跨卷展开后的位置」来算。
-     *
-     * pageContainers 对应的是 renderedPageIndexList（renderedVolumes 里有
-     * cur-1、cur、cur+1 好几卷，整体摊平），下标是在所有已渲染页里的位置；
-     * 而 computedVolIndex 只是**当前卷内**的偏移（curViewIndex - 卷首）。
-     * 两者只在渲染起点恰好是当前卷时才相等，否则差整整一个 volumeSize，
-     * 于是"从第 250 页进入"会滚到第 150 页。
-     *
-     * 原来还有一处 `computedVolIndex == 0 → 滚到顶部`：卷内第一页正好命中它，
+     * 目标容器必须按「跨卷展开后的真实 DOM」定位，不能用卷内偏移 computedVolIndex
+     * （它只是当前卷内位置，跨卷时与摊平后的容器下标差整整一个 volumeSize，
+     * 会把"从第 250 页进入"滚到第 150 页），也不能用可能滞后的 v-for ref 数组。
+     * 旧逻辑还有一处 `computedVolIndex == 0 → 滚到顶部`：卷内第一页正好命中它，
      * 第 100 页（volumeSize=100）会被直接滚到最顶，同样是错的。
      */
-    const localIndex = renderedPageIndexList.value.indexOf(store.curViewIndex)
-    const target = localIndex >= 0 ? pageContainers.value[localIndex] : null
+    const scroller = scrollView.value?.$el as HTMLElement | undefined
+    // 直接从实时 DOM 按 data-page-index 取目标容器。v-for 的模板 ref 数组在整卷窗口
+    // 被整体替换（例如运行时改 volumeSize，renderedVolumes 由 [1,2,3] 换成 [0,1,2]）
+    // 的同一帧可能滞后/错位，pageContainers[localIndex] 会取到别的页（实测滚到顶部 83）。
+    const target = scroller
+        ? (scroller.querySelector(`.page-container[data-page-index="${targetIndex}"]`) as HTMLElement | null)
+        : null
     if (!target) {
-        scrollView.value.scrollTo(0, animationTime)
+        // ensureVolumesForIndex 后理论上必然命中；仍找不到时不要滚到顶部
+        // （那会触发停止回调把页码回写），保持当前位置，等下一次跳页/滚动。
         return
     }
-    const offset = target.offsetTop - 100
+    const offset = Math.max(0, target.offsetTop - 100)
+    const currentTop = scroller ? scroller.scrollTop : 0
+    if (Math.abs(offset - currentTop) < 0.5) {
+        // 已在目标位置：AwesomeScrollView 不会启动滚动、也就不会有停止回调，
+        // 此时不能武装守卫，否则会在接下来 1.3s 内吞掉用户的手动滚动回写。
+        return
+    }
+    armProgrammaticJump(targetIndex)
     scrollView.value.scrollTo(offset, animationTime)
 }
 
 onMounted(() => {
     resetVolumesAroundCurrent()
+    nextTick(() => syncThumbObserver())
     setTimeout(() => {
         scrollToCurIndex()
     }, 200)
+})
+
+onUnmounted(() => {
+    disarmProgrammaticJump()
+    if (thumbObserver) {
+        thumbObserver.disconnect()
+        thumbObserver = null
+    }
 })
 
 // return a indexes array. the index is index of page, determining the show of pages.
@@ -194,6 +267,92 @@ function updateActivePageIndexes(): void {
     activePageIndexes.value = next
 }
 
+/**
+ * 近屏缩略图窗口：只有窗口内的页才挂载完整 ThumbView（图片/雪碧图 + 尺寸观察），
+ * 远离视口的页只保留黑色预览层和页码，降低首屏挂载长任务与常驻 ResizeObserver 数量。
+ * 首次渲染前先用索引窗口播种，避免首屏先出占位再补缩略图的闪烁；
+ * 之后由一个共享 IntersectionObserver 按元素实际位置维护（rootMargin 预留约两屏预载）。
+ */
+const THUMB_NEAR_INDEX_MARGIN = 2
+const thumbNearIndexes = ref<Set<number>>(new Set())
+
+function seedThumbNearIndexes(): void {
+    const next = new Set<number>()
+    const addRange = (from: number, to: number) => {
+        const start = Math.max(0, from)
+        const end = Math.min(store.pageCount - 1, to)
+        for (let i = start; i <= end; i++) {
+            next.add(i)
+        }
+    }
+    // 挂载瞬间滚动位置还在顶部（scrollToCurIndex 尚未执行），先保证首屏几页
+    addRange(0, THUMB_NEAR_INDEX_MARGIN)
+    // 同时覆盖恢复阅读位置附近，避免深页进入时先闪占位
+    addRange(store.curViewIndex - THUMB_NEAR_INDEX_MARGIN, store.curViewIndex + THUMB_NEAR_INDEX_MARGIN)
+    thumbNearIndexes.value = next
+}
+seedThumbNearIndexes()
+
+let thumbObserver: IntersectionObserver | null = null
+
+function ensureThumbObserver(): IntersectionObserver | null {
+    if (thumbObserver) {
+        return thumbObserver
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+        return null
+    }
+    const scroller = scrollView.value?.$el as HTMLElement | undefined
+    if (!scroller) {
+        return null
+    }
+    const preloadMarginPx = Math.max(1200, Math.round(window.innerHeight * 2))
+    thumbObserver = new IntersectionObserver((entries) => {
+        const next = new Set(thumbNearIndexes.value)
+        let changed = false
+        for (const entry of entries) {
+            const pageIndex = Number((entry.target as HTMLElement).dataset.pageIndex)
+            if (!Number.isInteger(pageIndex)) {
+                continue
+            }
+            if (entry.isIntersecting) {
+                if (!next.has(pageIndex)) {
+                    next.add(pageIndex)
+                    changed = true
+                }
+            } else if (next.has(pageIndex)) {
+                next.delete(pageIndex)
+                changed = true
+            }
+        }
+        if (changed) {
+            thumbNearIndexes.value = next
+        }
+    }, {
+        root: scroller,
+        rootMargin: `${preloadMarginPx}px 0px`,
+        threshold: 0,
+    })
+    return thumbObserver
+}
+
+/** 首次挂载 / 卷窗口变化后，把新出现的 page-container 纳入观察（observe 幂等） */
+function syncThumbObserver(): void {
+    const observer = ensureThumbObserver()
+    if (!observer) {
+        return
+    }
+    const containers = pageContainers.value as HTMLElement[] | null
+    if (!containers) {
+        return
+    }
+    for (const element of containers) {
+        if (element && element.dataset.pageIndex !== undefined) {
+            observer.observe(element)
+        }
+    }
+}
+
 const nearbyIndexList = computed(() => {
     let start = store.curViewIndex - store.loadNum
     if (start < 0) {
@@ -210,11 +369,41 @@ const nearbyIndexList = computed(() => {
     return result
 })
 
+/**
+ * 真正挂载 PageView 的页窗口：近屏缩略图窗口 ∪ 当前活跃页 ∪ 当前页 ± loadNum。
+ * 页面占位容器（.page-container + padding-bottom）仍然覆盖整卷，滚动高度/页码定位不变；
+ * 只是远离视口的页不再创建完整 PageView 组件实例、事件监听与浮层 DOM。
+ * 近屏窗口由 IntersectionObserver 提前约两屏维护，滚进视口前组件已挂好。
+ */
+const renderedPageViewIndexes = computed(() => {
+    const set = new Set<number>(thumbNearIndexes.value)
+    for (const index of activePageIndexes.value) {
+        set.add(index)
+    }
+    for (const index of nearbyIndexList.value) {
+        set.add(index)
+    }
+    return set
+})
+
 watch(() => store.curViewIndex, (newVal, oldVal) => {
     // sync pagination
     if (store.curViewIndexUpdater !== updater) {
         scrollToCurIndex()
     }
+})
+
+// 运行时改变卷大小（顶栏「每卷页数」设置，1..200）后，renderedVolumes 里的卷号仍按
+// 旧 size 摊平，批量摘除/新增容器还会让滚动条被浏览器钳制，停止回调据此把当前页
+// 几何回写成相邻页（实测深页 150 改 50 后被改成 149、目标页掉到视口外）。
+// 以当前页为中心重建窗口，并用程序化跳页守卫压住钳制期间的错误回写，再重新定位。
+watch(() => store.volumeSize, () => {
+    const target = store.curViewIndex
+    armProgrammaticJump(target)
+    resetVolumesAroundCurrent()
+    void nextTick()
+        .then(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+        .then(() => scrollToCurIndex())
 })
 
 function selectVol(volIndex: number) {
@@ -246,7 +435,10 @@ const renderedPageIndexList = computed(() => {
 
 watch(renderedPageIndexList, () => {
     // 卷窗口变了，新卷的页要按当前视口重新判定
-    nextTick(() => updateActivePageIndexes())
+    nextTick(() => {
+        updateActivePageIndexes()
+        syncThumbObserver()
+    })
 })
 
 /** 用「当前卷 - 1」起步，保证上下都有余量 */
@@ -261,6 +453,38 @@ function resetVolumesAroundCurrent(): void {
         list.unshift(cur - 1)
     }
     renderedVolumes.value = list
+}
+
+/**
+ * 外部跳页前确保目标页所在卷（含相邻一卷余量）已在渲染窗口内。
+ * 只增不删，与 maybeSlideWindow 的追加式窗口策略（性能轮刻意不卸载卷）一致，
+ * 避免跨卷深跳时目标容器不存在而走「滚到顶部」的错误兜底。
+ * 返回是否新增了卷（调用方据此等待新容器布局完成）。
+ */
+function ensureVolumesForIndex(index: number): boolean {
+    const total = computedVolumeSum.value
+    if (total <= 0 || index < 0 || index >= store.pageCount) {
+        return false
+    }
+    const targetVol = Math.floor(index / store.volumeSize)
+    const wanted = new Set<number>()
+    for (const v of [targetVol - 1, targetVol, targetVol + 1]) {
+        if (v >= 0 && v < total) {
+            wanted.add(v)
+        }
+    }
+    const current = new Set(renderedVolumes.value)
+    let changed = false
+    for (const v of wanted) {
+        if (!current.has(v)) {
+            current.add(v)
+            changed = true
+        }
+    }
+    if (changed) {
+        renderedVolumes.value = Array.from(current).sort((a, b) => a - b)
+    }
+    return changed
 }
 
 const SLIDE_TRIGGER_PX = 200
@@ -372,9 +596,11 @@ async function maybeSlideWindow(position: number): Promise<void> {
         }
 
         .page-container {
-            transition: all 0.3s ease;
+            transition: height 0.3s ease, opacity 0.3s ease;
             height: 0;
             position: relative;
+            /* 远屏页只保留占位容器，黑底与 PageView 的预览层一致，避免闪烁 */
+            background-color: black;
 
             &:first-of-type {
                 margin-top: 35px;

@@ -1,8 +1,9 @@
 <template>
-  <popover class="PopSlider" :active="active" :custom-style="{ maxWidth: 'min(92vw, 360px)' }" @close="emit('close')">
+  <popover class="PopSlider" :active="active" :custom-style="{ maxWidth: 'min(92vw, 360px)' }" :ignore-outer-click="showErrDialog" @close="emit('close')">
     <div class="content" @keydown="stopArrowEvent">
-      <input ref="inputElem" class="value" type="number" @keydown="watchKeyboard" v-model="value">
-      <slider class="slider" :min="min" :max="max" :step="step" :init="init" @change="emitChange"></slider>
+      <input ref="inputElem" class="value" type="number" inputmode="decimal" :aria-label="ariaLabel || i18n.valueInputLabel" @keydown="watchKeyboard" v-model="value">
+      <slider class="slider" :min="min" :max="max" :step="step" :precision="precision" :init="init" :aria-label="ariaLabel || i18n.valueInputLabel"
+        @change="emitChange"></slider>
       <flat-button class="button" :label="i18n.confirm" type="positive" @click="handleClick"></flat-button>
     </div>
     <SimpleDialog :title="i18n.tips" :active="showErrDialog" :md-text="errText" @close="() => showErrDialog = false" />
@@ -24,6 +25,8 @@ const props = withDefaults(defineProps<{
   step: number
   init: number
   isFloat: boolean
+  precision?: number
+  ariaLabel?: string
 }>(), {
   step: 1,
   isFloat: false
@@ -43,25 +46,35 @@ watch(() => props.init, (newVal) => {
 })
 
 function handleClick() {
-  handleInput()
-  emit('close')
+  // 只有输入合法、成功提交后才关闭弹层；越界时保留弹层并弹出错误提示。
+  // 否则错误 SimpleDialog 嵌在 popover 默认插槽里，会随 popover 一起被 v-if 销毁，永远不可见。
+  if (handleInput()) {
+    emit('close')
+  }
 }
 
 function emitChange(val) {
   emit('change', val)
 }
 
-function handleInput() {
+// 返回是否校验通过并已提交。越界 / 非有限数时回写初始值并展示错误，返回 false。
+function handleInput(): boolean {
   inputElem.value!.blur()
-  if (!props.isFloat) {
-    value.value = Math.floor(value.value)
-  }
-  if (value.value < props.min || value.value > props.max) {
+  const num = Number(value.value)
+  if (!Number.isFinite(num)) {
     value.value = props.init
     showErrDialog.value = true
-  } else {
-    emitChange(value.value)
+    return false
   }
+  const normalized = props.isFloat ? num : Math.floor(num)
+  if (normalized < props.min || normalized > props.max) {
+    value.value = props.init
+    showErrDialog.value = true
+    return false
+  }
+  value.value = normalized
+  emitChange(normalized)
+  return true
 }
 
 function watchKeyboard(e) {
@@ -106,16 +119,20 @@ div {
 
     >.value {
       background: transparent;
-      border: none;
-      width: 30px;
-      color: #2ecc70;
+      border: 1px solid transparent;
+      border-radius: var(--eh-radius-xs, 4px);
+      min-width: 44px;
+      width: 44px;
+      min-height: 32px;
+      padding: 2px 4px;
+      color: #18794e;
       margin-right: 7px;
-      font-size: 13px;
+      font-size: var(--eh-font-size-sm, 13px);
       text-align: center;
 
       &:focus {
-        outline-width: 0;
-        color: #222222;
+        border-color: var(--eh-color-border-strong, #b8c6d5);
+        color: var(--eh-color-text, #1d2b3f);
       }
     }
   }

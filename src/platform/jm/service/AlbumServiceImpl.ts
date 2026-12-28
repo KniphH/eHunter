@@ -28,6 +28,15 @@ declare const unsafeWindow: Window & Record<string, unknown> | undefined
 /** 还没拿到真实尺寸时的兜底比例（高 / 宽） */
 const FALLBACK_HEIGHT_OF_WIDTH = 1.4
 
+/**
+ * 最多缓存多少页还原结果。
+ *
+ * 还原后每页 1~3 MB，整本几百页全留着就是几百 MB —— 之前这张表只增不减，
+ * 读到后面内存一路涨。上限取 24，和超分结果缓存同一个量级：
+ * 书页模式往回翻几页能命中，再远就重新下载，代价只有一次请求。
+ */
+const RESOLVED_CACHE_LIMIT = 24
+
 export class JmAlbumServiceImpl implements AlbumService {
   private imgPageInfos: Array<ImgPageInfo> = []
   private thumbInfos: Array<ThumbInfo> = []
@@ -37,11 +46,20 @@ export class JmAlbumServiceImpl implements AlbumService {
   private pageNames: string[] = []
   /** 每页的原始地址（打乱的那份） */
   private originalSources: string[] = []
-  /** 已还原好的 blob URL：index -> url */
+  /** 每页的章节 aid（img[data-chapter-aid]，0 表示缺失、回退全局 aid） */
+  private chapterAids: number[] = []
+  /**
+   * 已还原好的 blob URL：index -> url。
+   *
+   * 迭代顺序就是「最近用过」的顺序（队尾最新），超过 RESOLVED_CACHE_LIMIT 从队头淘汰。
+   * 这张表是**唯一**记录本服务产出过哪些 blob 的地方：dispose / 淘汰都靠它，
+   * 不再另外维护一个 ownUrls 数组——两份账本一旦不同步就会漏 revoke。
+   */
   private resolved = new Map<number, string>()
   /** 同一页正在还原时复用同一个 Promise，避免重复下载 */
   private inflight = new Map<number, Promise<string>>()
-  private ownUrls: Array<string> = []
+  /** 已经 dispose 过：之后的取址不再下载，免得往已清空的表里塞新 blob */
+  private disposed = false
 
   private reportInitializationStep: (step: InitializationStepUpdate) => void = () => {}
   private initializationStepStatus: Record<string, InitializationStepUpdate['status']> = {}
@@ -106,14 +124,19 @@ export class JmAlbumServiceImpl implements AlbumService {
       )
 
       // 只登记地址，不下载：真正的下载与还原推迟到要显示某一页时
-      const collected: Array<{ src: string, pageName: string }> = []
+      const collected: Array<{ src: string, pageName: string, chapterAid: number }> = []
       for (const container of containers) {
         const img = container.querySelector<HTMLImageElement>('img[id^="album_photo_"]')
         const url = img?.getAttribute('data-original') || img?.getAttribute('src') || ''
         if (!url) {
           continue
         }
-        collected.push({ src: url, pageName: (container.id || '').split('.')[0] })
+        collected.push({
+          src: url,
+          pageName: (container.id || '').split('.')[0],
+          // 多章节聚合页每页可带自己的章节 aid；缺失时为 0，resolvePage 回退全局 aid
+          chapterAid: Number(img?.getAttribute('data-chapter-aid')) || 0,
+        })
       }
       if (collected.length === 0) {
         const reason = 'Failed to extract page images.'
@@ -123,6 +146,7 @@ export class JmAlbumServiceImpl implements AlbumService {
 
       this.originalSources = collected.map(item => item.src)
       this.pageNames = collected.map(item => item.pageName)
+      this.chapterAids = collected.map(item => item.chapterAid)
       this.buildPageInfos()
       this.updateInitializationStep(
         createStepUpdate(this.initializationStepMap.renderScrambledPages, 'success', 'on demand'),
@@ -164,6 +188,13 @@ export class JmAlbumServiceImpl implements AlbumService {
 
     const cached = this.resolved.get(index)
     if (cached) {
+      /*
+       * 命中即「最近用过」：删了再插，把它挪到队尾。
+       * 不挪的话淘汰就按第一次还原的顺序来，正显示着的那页会被先淘汰，
+       * 翻回去又得重新下载还原。
+       */
+      this.resolved.delete(index)
+      this.resolved.set(index, cached)
       return { ...info, src: cached }
     }
 
@@ -191,17 +222,57 @@ export class JmAlbumServiceImpl implements AlbumService {
     }
   }
 
-  dispose(): void {
-    for (const url of this.ownUrls) {
-      try {
-        URL.revokeObjectURL(url)
-      } catch {
-        // 忽略
-      }
+  /**
+   * 丢掉这一页的还原结果，下一次取址重新下载并还原。
+   *
+   * 上层发现「显示出来的不是这一页的图」（宽高比对不上）时会调这里。
+   * 不清的话重试永远拿回同一张错图，页面就一直卡在换源循环里。
+   */
+  invalidateImgSrc(index: number): void {
+    const url = this.resolved.get(index)
+    if (!url) {
+      return
     }
-    this.ownUrls = []
+    this.resolved.delete(index)
+    this.revokeQuietly(url)
+  }
+
+  dispose(): void {
+    this.disposed = true
+    for (const url of this.resolved.values()) {
+      this.revokeQuietly(url)
+    }
     this.resolved.clear()
     this.inflight.clear()
+  }
+
+  /**
+   * 淘汰最久没用到的还原结果。
+   *
+   * Map 的迭代顺序就是插入顺序，命中 / 新增都会被挪到队尾（见 getImgSrc），
+   * 所以队头就是最久没碰过的那页。淘汰时**必须** revoke：
+   * 只从表里删掉字符串不会释放那张图，blob 会一直占着内存。
+   */
+  private evictResolved(): void {
+    while (this.resolved.size > RESOLVED_CACHE_LIMIT) {
+      const oldest = this.resolved.keys().next()
+      if (oldest.done) {
+        return
+      }
+      const url = this.resolved.get(oldest.value)
+      this.resolved.delete(oldest.value)
+      if (url) {
+        this.revokeQuietly(url)
+      }
+    }
+  }
+
+  private revokeQuietly(url: string): void {
+    try {
+      URL.revokeObjectURL(url)
+    } catch {
+      // 忽略
+    }
   }
 
   /** 下载 + 还原一页，返回可直接用的 blob URL（失败时退回原地址） */
@@ -210,7 +281,13 @@ export class JmAlbumServiceImpl implements AlbumService {
     if (!raw) {
       return ''
     }
-    const aid = readGlobalNumber('aid')
+    if (this.disposed) {
+      // 已经卸载就别再下载：算出来的 blob 没人接，也没人回收
+      return raw
+    }
+    // 章节 aid 优先取该页 img 的 data-chapter-aid（历史修复 29875d7，按需重构时遗漏），
+    // 缺失时再回退页面全局 aid。
+    const aid = this.chapterAids[index] || readGlobalNumber('aid')
     const pageName = this.pageNames[index] || ''
     const blocks = getBlockCount(aid, pageName)
 
@@ -220,9 +297,13 @@ export class JmAlbumServiceImpl implements AlbumService {
       if (!fixed) {
         return raw
       }
+      if (this.disposed) {
+        // 下载期间被 dispose 了：同上前面的道理，别产出没人管的 blob
+        return raw
+      }
       const url = URL.createObjectURL(fixed)
-      this.ownUrls.push(url)
       this.resolved.set(index, url)
+      this.evictResolved()
 
       /*
        * 还原后的图尺寸是准的，顺便修正这一页的高宽比。

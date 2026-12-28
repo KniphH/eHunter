@@ -1,15 +1,17 @@
 <template>
     <teleport :to="teleportTarget">
         <transition name="slow-opacity-fade" appear>
-            <div v-if="active" ref="modal" class="simple-modal">
-                <div class="simple-dialog" @click.stop="" @wheel.stop="">
-                    <div class="background" @click="onClickBackground"></div>
+            <div v-if="active" class="simple-modal">
+                <div ref="dialogRef" class="simple-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId"
+                    @click.stop="" @wheel.stop="">
+                    <div class="background" aria-hidden="true" @click="onClickBackground"></div>
                     <article>
-                        <h4>{{ title }}</h4>
-                        <p class="markdown" v-if="mdText != undefined" v-html="MdRenderer.render(mdText)"></p>
+                        <h4 :id="titleId">{{ title }}</h4>
+                        <p class="markdown" aria-live="polite" v-if="mdText != undefined" v-html="MdRenderer.render(mdText)"></p>
                         <div class="operation-bar">
                             <flat-button class="operation" v-for="operation in actualOperations" :key="operation.name"
                                 :label="operation.name" :type="operation.btnType" mode="inline"
+                                :disabled="operation.disabled || operation.loading"
                                 @click="onClick(operation)">
                             </flat-button>
                         </div>
@@ -28,12 +30,16 @@ const teleportTarget = computed(() => getMountPoint() || document.body)
 
 import FlatButton from './FlatButton.vue'
 import MdRenderer from '../../utils/MdRenderer'
-import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { i18n } from '../../store/i18n'
+import { computed, ref, watch, onBeforeUnmount, useId } from 'vue'
+import { useModal } from '../composables/useModal'
 
 interface Operation {
     name: string
     btnType: string // plain, positive...
     isCloseModal: boolean
+    disabled?: boolean
+    loading?: boolean
     onClick?: () => void
 }
 
@@ -49,14 +55,15 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits(['close'])
 
-const modal = ref<HTMLDivElement | null>(null)
+const dialogRef = ref<HTMLDivElement | null>(null)
+const titleId = useId()
 
 const actualOperations = computed((): Operation[] => {
     if (props.operations != undefined && props.operations.length > 0) {
         return props.operations
     }
     return [{
-        name: 'CONFIRM',
+        name: i18n.value.confirm,
         btnType: 'plain',
         isCloseModal: true,
     }]
@@ -69,6 +76,9 @@ function onClickBackground() {
 }
 
 function onClick(operation: Operation) {
+    if (operation.disabled || operation.loading) {
+        return
+    }
     if (operation.onClick) {
         operation.onClick()
     }
@@ -79,8 +89,17 @@ function onClick(operation: Operation) {
 
 function enter(e) {
     if (e.key === 'Enter' && actualOperations.value.length === 1) {
-        let modals = document.querySelectorAll('.simple-modal')
-        if (modals.length <= 1 || modals[modals.length - 1] === modal.value) {
+        /*
+         * 只在「最顶层那个对话框」上响应 Enter。
+         *
+         * 原来用 document.querySelectorAll('.simple-modal')：插件整体挂在 Shadow DOM 里，
+         * 这条查询永远返回空数组，`modals.length <= 1` 恒为真 —— 多弹窗叠加时
+         * 一次 Enter 会把所有单按钮对话框一起确认掉。
+         * 查询范围必须落在 teleport 的那个根上（就是挂载点本身）。
+         */
+        const scope: ParentNode = getMountPoint() || document
+        const modals = scope.querySelectorAll('.simple-modal')
+        if (modals.length <= 1 || (dialogRef.value && modals[modals.length - 1]?.contains(dialogRef.value))) {
             onClick(actualOperations.value[0])
         }
     }
@@ -121,9 +140,18 @@ watch(() => props.active, newVal => {
     } else {
         unbindEnter()
     }
-})
+}, { immediate: true })
 
 onBeforeUnmount(unbindEnter)
+
+useModal({
+    isOpen: () => props.active,
+    root: () => dialogRef.value,
+    onEscape: () => {
+        if (!props.isCompulsive) emit('close')
+    },
+    closeOnEsc: !props.isCompulsive,
+})
 </script>
 
 <style lang="scss" scoped>
@@ -140,12 +168,13 @@ div {
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 10030;
+    z-index: var(--eh-z-modal, 600);
     overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 .simple-dialog {
-    box-shadow: 1px 1px 5px 1px rgba(0, 0, 0, 0.1);
+    box-shadow: var(--eh-shadow-md);
     position: absolute;
     width: 100%;
     height: 100%;
@@ -154,39 +183,42 @@ div {
 
     >.background {
         flex: 1;
-        background: $modal_view_bg;
+        background: var(--eh-color-overlay, rgba(15, 23, 42, 0.58));
     }
 
     >article {
         display: flex;
         flex-direction: column;
         position: absolute;
-        background: white;
-        border-radius: 3px;
+        background: var(--eh-color-surface, #fff);
+        border-radius: var(--eh-radius-lg, 12px);
         min-width: 430px;
         min-height: 110px;
-        max-width: 50%;
+        max-width: min(640px, 50%);
         max-height: 88%;
         left: 50%;
         top: 50%;
         transform: translate(-50%, -50%);
         padding: 19px 22px;
+        box-shadow: var(--eh-shadow-lg);
 
         >h4 {
             box-sizing: border-box;
-            font-size: 22px;
+            font-size: var(--eh-font-size-title, 22px);
             text-align: left;
             margin: 2px 0px;
             padding-bottom: 10px;
-            color: #000000;
-            font-weight: lighter;
+            color: var(--eh-color-text, #1d2b3f);
+            font-weight: 600;
         }
 
         >p {
-            color: rgba(0, 0, 0, 0.8);
+            color: var(--eh-color-text-secondary, #44546a);
             text-align: left;
-            font-size: 16px;
+            font-size: var(--eh-font-size-md, 16px);
+            line-height: var(--eh-line-height-base, 1.5);
             overflow: auto;
+            overscroll-behavior: contain;
             flex: 1;
         }
 
@@ -212,6 +244,11 @@ div {
 
             >p {
                 font-size: 14px;
+            }
+
+            :deep(.flat-button.operation) {
+                min-height: 44px;
+                min-width: 64px;
             }
         }
     }

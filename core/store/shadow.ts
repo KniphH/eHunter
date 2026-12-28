@@ -8,6 +8,14 @@
  */
 let mountPoint: HTMLElement | null = null
 
+/**
+ * 宿主页面上那个全屏浮层容器的 id（与 src/main.ts 的 EHUNTER_CONTAINER_ID 同值）。
+ *
+ * 组件里凡是需要「拿到阅读器容器」的地方都要用它：容器在文档层，
+ * 里面的 `.ehunter-app` 等节点在 shadow root 里，两者查询方式完全不同。
+ */
+export const EHUNTER_HOST_ID = 'ehunter-app'
+
 export function setMountPoint(element: HTMLElement | null): void {
     mountPoint = element
 }

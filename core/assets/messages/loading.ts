@@ -35,11 +35,6 @@ export const loading: Record<string, { cn: string, en: string, jp: string }> = {
         en: 'Loading image...',
         jp: '画像を読み込む..'
     },
-    loadingImgUrl: {
-        cn: '加载图片地址中...',
-        en: 'Loading image url..',
-        jp: '画像URLを読み込む..'
-    },
     reload: {
         cn: '重载',
         en: 'Reload',
@@ -54,6 +49,11 @@ export const loading: Record<string, { cn: string, en: string, jp: string }> = {
         cn: '{sec} 秒后自动重试',
         en: 'retrying in {sec}s',
         jp: '{sec} 秒後に自動再試行'
+    },
+    loadingThumbPlaceholder: {
+        cn: '当前为缩略图占位，后台重试真实图片中',
+        en: 'Showing thumbnail placeholder, retrying full image',
+        jp: 'サムネイル表示中、元画像を再試行しています'
     },
     noOriginalImg: {
         cn: '无原图, 请刷新',
@@ -85,24 +85,4 @@ export const loading: Record<string, { cn: string, en: string, jp: string }> = {
         en: 'Automatically retry with another source when loading fails',
         jp: '読み込み失敗時に別ソースで自動再試行'
     },
-    changingToSmallFailed: {
-        cn: '无缝切换至`"Normal"`模式失败，可能是网络错误，可刷新重试或者返回前一页将预览图的大小模式切换为`"Normal"`。',
-        en: 'Changing to `"Normal"` mode failed, because of poor network. You can reload this page or go back to previous page and change the mode of thumbnails to `"Normal"`',
-        jp: 'ネットワークが不十分であるため、`「Normal」`モードに変更できませんでした。 このページをリロードするか、前のページに戻ってサムネイルのモードを`「Normal」`に変更することができます'
-    },
-    loadingTip: {
-        cn: '在前页采用Normal模式查看缩略图可加速加载',
-        en: 'You can use "Normal" mode of thumbnail in previous page to accelerate the load.',
-        jp: '前のページでサムネイルの「Normal」モードを使用して、読み込みを高速化できます。'
-    },
-    loadingFailedAndRefresh: {
-        cn: '加载错误, 刷新重试',
-        en: 'Loading failed, please refresh to retry',
-        jp: '読み込みに失敗しました。もう一度試してください'
-    },
-    failedMsg: {
-        cn: '错误信息',
-        en: 'Error message',
-        jp: 'エラーメッセージ'
-    },
-}
+    }

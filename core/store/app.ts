@@ -5,7 +5,7 @@ import type { AlbumService } from '../service/AlbumService'
 import { NameAlbumService } from '../service/AlbumService'
 import type { ImgPageInfo, ThumbInfo } from 'core/model/model'
 import { initViewportSizeUpdater, initKeyboardListener, resetAutoFlipTimer, checkInstructions, openWelcomeInstructionDialog, checkVersion } from './event'
-import { readScriptValue, writeScriptValue } from '../service/scriptStorage'
+import { clearScriptStorage, readScriptValue, writeScriptValue } from '../service/scriptStorage'
 import {
     clampThumbSize,
     createDefaultLayoutPreference,
@@ -21,6 +21,7 @@ import {
 import { readLayoutPreference, writeLayoutPreference } from './layoutPreference'
 import { setSuperResCacheLimit, superResolutionService, setOutputEncode, type SuperResEncode, type SuperResShaderFile } from '../service/SuperResolutionService'
 import { isInSuperResWindow, superResPriority } from '../service/renderQueue'
+import { resetPageSnapshots } from '../service/StatsService'
 import { GalleryDownloadService } from '../service/GalleryDownloadService'
 import type { DownloadStatusEvent, DownloadTaskPhase, DownloadSeverity } from '../service/GalleryDownloadService'
 import {
@@ -332,6 +333,11 @@ function parseUnifiedSettingsPreference(rawData: any): UnifiedSettingsPreference
 /** 设置写入的合并窗口：拖滑杆时每次 input 都会触发 setter，没必要每次都序列化整份设置 */
 const SETTINGS_PERSIST_DEBOUNCE_MS = 150
 let settingsPersistTimer: number | null = null
+/**
+ * 恢复出厂设置进行中：clearScriptStorage() 之后会立刻 reload，
+ * 期间任何防抖写入 / beforeunload flush 都必须跳过，否则刚清掉的设置会被回写复活。
+ */
+let factoryResetting = false
 
 /** 立即写入。只由 debounce 到期或页面隐藏/卸载时调用，setter 里请用 persistUnifiedSettingsState() */
 function writeUnifiedSettingsState() {
@@ -389,6 +395,9 @@ function writeUnifiedSettingsState() {
  * 页面隐藏或卸载时由 flushSettingsPersist() 兜底，避免最后一次改动丢失。
  */
 function persistUnifiedSettingsState() {
+    if (factoryResetting) {
+        return
+    }
     if (settingsPersistTimer !== null) {
         window.clearTimeout(settingsPersistTimer)
     }
@@ -399,7 +408,7 @@ function persistUnifiedSettingsState() {
 }
 
 function flushSettingsPersist() {
-    if (settingsPersistTimer === null) {
+    if (factoryResetting || settingsPersistTimer === null) {
         return
     }
     window.clearTimeout(settingsPersistTimer)
@@ -885,10 +894,10 @@ function upgradeAllLoadedPages(): void {
         }
         // 只补当前阅读方向上的页：开开关时把前面的页也算一遍纯属浪费，
         // 用户已经看过了，真翻回去它们会重新入队。
-        if (!isInSuperResWindow(index, center)) {
+        if (!isInSuperResWindow(index, center, store.superResLookahead)) {
             return
         }
-        void superResolutionService.resolve(originalSrc, superResPriority(index, center)).then((upgraded) => {
+        void superResolutionService.resolve(originalSrc, superResPriority(index, center, store.superResLookahead)).then((upgraded) => {
             if (!store.superResEnabled || !upgraded || upgraded === originalSrc) {
                 return
             }
@@ -1233,10 +1242,10 @@ export const storeAction = {
                 return
             }
             // 同理：只重跑当前阅读方向上的页，其余页翻到时再算
-            if (!isInSuperResWindow(index, store.curViewIndex)) {
+            if (!isInSuperResWindow(index, store.curViewIndex, store.superResLookahead)) {
                 return
             }
-            void superResolutionService.resolve(originalSrc, superResPriority(index, store.curViewIndex)).then((upgraded) => {
+            void superResolutionService.resolve(originalSrc, superResPriority(index, store.curViewIndex, store.superResLookahead)).then((upgraded) => {
                 if (!store.superResEnabled || !upgraded || upgraded === originalSrc) {
                     return
                 }
@@ -1309,7 +1318,7 @@ export const storeAction = {
             if (!originalSrc) {
                 return
             }
-            void superResolutionService.resolve(originalSrc, superResPriority(index, center)).then((upgraded) => {
+            void superResolutionService.resolve(originalSrc, superResPriority(index, center, store.superResLookahead)).then((upgraded) => {
                 if (!store.superResEnabled || !upgraded || upgraded === originalSrc) {
                     return
                 }
@@ -1408,9 +1417,29 @@ export const storeAction = {
         try {
             store.factoryResetStatus = 'running'
             store.factoryResetErrorMessage = ''
-            localStorage.clear()
+            /*
+             * 先停掉设置防抖写入并封住 flush：clearScriptStorage() 之后到 reload
+             * 真正卸载页面前，挂起的 150ms 定时器、beforeunload/visibilitychange
+             * 的 flush 都可能把整份设置重新写回存储，导致「恢复出厂设置后设置又回来了」。
+             */
+            factoryResetting = true
+            if (settingsPersistTimer !== null) {
+                window.clearTimeout(settingsPersistTimer)
+                settingsPersistTimer = null
+            }
+            /*
+             * 只清本脚本自己的键。
+             *
+             * 原来这里是 `localStorage.clear()`：localStorage 按 origin 共享，
+             * 一句 clear 会把宿主站点（e-hentai / nhentai / pixiv …）自己的
+             * 登录态、阅读进度、站点偏好一起抹掉，而且不可恢复。
+             * scriptStorage 早就为此写好了 clearScriptStorage（GM 侧按 ehunter 前缀、
+             * localStorage 侧按前缀扫描），这里直接复用。
+             */
+            clearScriptStorage()
             window.location.reload()
         } catch (e) {
+            factoryResetting = false
             store.factoryResetStatus = 'failed'
             store.factoryResetErrorMessage = 'Factory reset failed'
         }
@@ -1690,6 +1719,9 @@ export function init(albumService: AlbumService) {
     // Always refresh album data from the (possibly new) service. This is what allows
     // SPA re-initialization on Pixiv: when the URL changes without a full reload we call
     // init() again with a fresh service instead of tearing down the app.
+    // 新作品的逐页统计快照按页号索引，必须先清掉上一本的残留，否则
+    // summarizeAlbum(新 pageCount) 会把旧作品未访问页的状态混进新作品汇总。
+    resetPageSnapshots()
     store.pageCount = albumService.getPageCount()
     runtimeAlbumService = albumService
     // 页数可能后续增长（wnacg 边扫边补），回调里同步页数**并补齐两个数组**

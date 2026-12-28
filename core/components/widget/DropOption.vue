@@ -1,13 +1,34 @@
 <template>
-    <div class="drop-option" @click="onSelect">
-        <div class="text clickable no-select">{{ curValName }}</div>
-        <DropDownIcon class="icon-drop-down clickable no-select" />
+    <div class="drop-option">
+        <button
+            ref="triggerRef"
+            type="button"
+            class="trigger"
+            aria-haspopup="listbox"
+            :aria-expanded="active ? 'true' : 'false'"
+            :aria-label="ariaLabel || String(curValName)"
+            @click="onSelect"
+            @keydown="onTriggerKeydown">
+            <span class="text clickable no-select">{{ curValName }}</span>
+            <DropDownIcon class="icon-drop-down clickable no-select" aria-hidden="true" />
+        </button>
         <popover :active="active" :custom-style="{ 'margin-left': '7px', 'margin-top': '4px' }" @close="onClose">
-            <div class="options no-select">
-                <div class="item" v-for="(item, index) in list" :key="item.name || item.i18nKey"
+            <div
+                ref="optionsRef"
+                class="options no-select"
+                role="listbox"
+                :aria-label="ariaLabel || String(curValName)"
+                @keydown="onOptionsKeydown">
+                <button
+                    type="button"
+                    class="item"
+                    role="option"
+                    v-for="(item, index) in list"
+                    :key="item.name || item.i18nKey"
+                    :aria-selected="item.val == curVal ? 'true' : 'false'"
                     @click="onClick(index)">
                     <span>{{ item.i18nKey ? i18n[item.i18nKey] : item.name }}</span>
-                </div>
+                </button>
             </div>
         </popover>
     </div>
@@ -17,7 +38,7 @@
 import DropDownIcon from '../../assets/svg/drop_down.svg?component'
 import Popover from './Popover.vue'
 import { i18n } from '../../store/i18n'
-import { ref, computed } from 'vue'
+import { ref, computed, nextTick } from 'vue'
 
 interface ListItem {
     name?: string
@@ -32,6 +53,7 @@ const props = withDefaults(defineProps<{
     curVal: string | number,
     formatCurValByList?: boolean,
     useAbbrName?: boolean,
+    ariaLabel?: string,
 }>(), {
     formatCurValByList: false,
     useAbbrName: false
@@ -39,19 +61,64 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits(['change'])
 
-let active = ref(false)
+const active = ref(false)
+const triggerRef = ref<HTMLButtonElement | null>(null)
+const optionsRef = ref<HTMLDivElement | null>(null)
 
 function onSelect() {
     active.value = !active.value
+    if (active.value) {
+        nextTick(() => {
+            const selected = optionsRef.value?.querySelector<HTMLButtonElement>('button[aria-selected="true"]')
+            const first = optionsRef.value?.querySelector<HTMLButtonElement>('button.item')
+            ;(selected || first)?.focus()
+        })
+    }
 }
 
 function onClose() {
     active.value = false
+    triggerRef.value?.focus()
+}
+
+function onTriggerKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        if (!active.value) onSelect()
+    }
+}
+
+function moveOption(delta: number) {
+    const items = Array.from(optionsRef.value?.querySelectorAll<HTMLButtonElement>('button.item') || [])
+    if (items.length === 0) return
+    const current = items.indexOf(document.activeElement as HTMLButtonElement)
+    items[(current + delta + items.length) % items.length].focus()
+}
+
+function onOptionsKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        moveOption(1)
+    } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        moveOption(-1)
+    } else if (e.key === 'Home') {
+        e.preventDefault()
+        optionsRef.value?.querySelector<HTMLButtonElement>('button.item')?.focus()
+    } else if (e.key === 'End') {
+        e.preventDefault()
+        const items = optionsRef.value?.querySelectorAll<HTMLButtonElement>('button.item')
+        items?.[items.length - 1]?.focus()
+    } else if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+    }
 }
 
 function onClick(index) {
-    onSelect()
+    active.value = false
     emit('change', props.list[index].val, index)
+    triggerRef.value?.focus()
 }
 
 const curValName = computed(() => {
@@ -79,57 +146,95 @@ const curValName = computed(() => {
 @import "../../style/_responsive";
 @import "../../style/_variables";
 
-div {
-    display: flex;
-}
-
 .drop-option {
     position: relative;
+    display: flex;
+    flex-direction: row;
     justify-content: center;
     align-items: center;
     overflow: visible;
-    cursor: pointer;
 
-    >.text {
-        margin-left: 7px;
-        padding: 3px 5px;
-        background: rgba(0, 0, 0, 0.2);
-        white-space: nowrap;
-        color: white;
-        font-size: 14px;
-    }
+    > .trigger {
+        position: relative;
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        justify-content: center;
+        min-height: 28px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        font: inherit;
+        cursor: pointer;
+        border-radius: var(--eh-radius-xs, 4px);
 
-    >.icon-drop-down {
-        fill: white;
-        height: 18px;
-        width: 18px;
-        margin-left: 2px;
+        &::before {
+            content: '';
+            position: absolute;
+            inset: -8px;
+        }
+
+        > .text {
+            margin-left: 7px;
+            padding: 3px 5px;
+            background: rgba(0, 0, 0, 0.2);
+            white-space: nowrap;
+            color: white;
+            font-size: 14px;
+            border-radius: 3px;
+        }
+
+        > .icon-drop-down {
+            fill: white;
+            height: 18px;
+            width: 18px;
+            margin-left: 2px;
+            flex-shrink: 0;
+        }
+
+        &:hover > .text,
+        &[aria-expanded="true"] > .text {
+            background: rgba(0, 0, 0, 0.35);
+        }
     }
 
     .options {
+        display: flex;
         flex-direction: column;
-        transition: all 0.3s ease;
+        padding: 4px;
+        gap: 2px;
+        transition: opacity var(--eh-duration-normal, 200ms) ease, transform var(--eh-duration-normal, 200ms) ease;
+        max-height: min(60vh, 320px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
 
-        >.item {
-            padding: 5px 10px;
-            white-space: nowrap;
-            color: rgba(0, 0, 0, 0.8);
+        > .item {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            min-height: 36px;
             padding: 7px 11px;
-            min-width: 52px;
-            transition: all 0.3s ease;
+            border: 0;
+            background: transparent;
+            white-space: nowrap;
+            text-align: left;
+            font: inherit;
+            color: var(--eh-color-text, #1d2b3f);
+            min-width: 64px;
+            border-radius: var(--eh-radius-sm, 6px);
+            cursor: pointer;
+            transition: background-color var(--eh-duration-fast, 120ms) ease, color var(--eh-duration-fast, 120ms) ease;
 
-            >span {
-                transition: all 0.3s ease;
+            > span {
+                transition: transform var(--eh-duration-fast, 120ms) ease, color var(--eh-duration-fast, 120ms) ease;
             }
 
-            &:hover {
-                cursor: pointer;
-                background: rgba(0, 0, 0, 0.1);
+            &:hover,
+            &[aria-selected="true"] {
+                background: var(--eh-color-accent-soft, #e8f4ed);
 
-                >span {
-                    color: $accent_color;
-                    margin-left: 5px;
-                    margin-right: -5px;
+                > span {
+                    color: var(--eh-color-accent, #18794e);
                 }
             }
         }

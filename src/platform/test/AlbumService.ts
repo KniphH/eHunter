@@ -96,8 +96,15 @@ export class TestAlbumService implements AlbumService {
         const sumOfThumbInSprite = (this.getPageCount() - (index + 1)) >= this.getPageCount() % 20 ?
             20 : (this.getPageCount() % 20)
         let percentage
-        if (imgPageInfo.heightOfWidth >= 1.43) {
-            percentage = 1 / (sumOfThumbInSprite * (1 - (1 / imgPageInfo.heightOfWidth) * (imgPageInfo.thumbHeight! / (sumOfThumbInSprite * 100))))
+        if (sumOfThumbInSprite <= 1) {
+            // 最后一个拼版只剩 1 张（pageCount % 20 === 1，含 pageCount=1）时，
+            // 旧 else 分支 1/(1-1)=Infinity，而 indexInSprite 恒为 0，
+            // 0*Infinity=NaN，最终输出 background-position: NaN% 0，预览定位失效。
+            percentage = 0
+        } else if (imgPageInfo.heightOfWidth >= 1.43) {
+            const thumbHeight = imgPageInfo.thumbHeight || 0
+            const denominator = sumOfThumbInSprite * (1 - (1 / imgPageInfo.heightOfWidth) * (thumbHeight / (sumOfThumbInSprite * 100)))
+            percentage = denominator > 0 ? 1 / denominator : 0
         } else {
             percentage = 1 / (sumOfThumbInSprite - 1)
         }

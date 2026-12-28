@@ -4,7 +4,9 @@ import config from '../../src/config'
 import { getWelcomeInstructionText } from '../assets/instructions'
 import { getVersionNotesText } from '../assets/versionNotes'
 import { TextReq } from '../../src/platform/base/request/TextReq'
+import { EHUNTER_HOST_ID } from './shadow'
 import pkgJson from '../../package.json'
+import { hasOpenModal } from '../utils/modalManager'
 
 interface UpdateDialogOperation {
     name: string
@@ -20,8 +22,16 @@ interface UpdateMessage {
     duration: number
 }
 
-function getEhunterElem() : HTMLDivElement|null {
-    return document.querySelector('.ehunter-container')
+function getEhunterElem(): HTMLDivElement | null {
+    /*
+     * 取宿主里那个全屏浮层容器 #ehunter-app（position: fixed、宽高 100%）。
+     *
+     * 原来查的是 `.ehunter-container`：这个 class 只有测试页 core/TestApp.vue 才有，
+     * 真实站点上恒为 null。于是 updateViewportSize 里的宽度永远走 innerWidth 兜底，
+     * 注释里写的「宽度仍用容器，因为浮层可能不是全宽」这条路径从来没生效过——
+     * 一旦容器真的不是全宽（比如以后做成侧边停靠），宽度就会算错。
+     */
+    return document.getElementById(EHUNTER_HOST_ID) as HTMLDivElement | null
 }
 
 let resizeTimeoutId: number = 0
@@ -39,7 +49,7 @@ function updateViewportSize() {
      * 与其继续纠缠谁在占位，不如让高度彻底脱离容器：innerHeight 只反映真实视口。
      * 宽度仍用容器，因为浮层可能不是全宽（侧边目录栏）。
      */
-    storeAction.setViewportHeight(window.innerHeight)
+    storeAction.setViewportHeight(window.visualViewport?.height || window.innerHeight)
     if (elem && elem.offsetWidth > 0) {
         storeAction.setViewportWidth(elem.offsetWidth)
     } else {
@@ -58,18 +68,24 @@ export function initViewportSizeUpdater() {
     // container's size cannot be read synchronously at init (it would otherwise be measured
     // as 0, leaving the reader blank until the first resize/zoom).
     requestAnimationFrame(() => requestAnimationFrame(updateViewportSize))
-    window.addEventListener('resize', () => {
+    const scheduleViewportUpdate = () => {
         window.clearTimeout(resizeTimeoutId)
         resizeTimeoutId = window.setTimeout(() => {
             updateViewportSize()
         }, 50)
-    });
+    }
+    window.addEventListener('resize', scheduleViewportUpdate)
+    window.visualViewport?.addEventListener('resize', scheduleViewportUpdate)
 }
 
 function handleKeyboardEvent(e: any) {
     const keyboardUpdater = 'keyboard'
     const rawKey = typeof e.key === 'string' ? e.key : ''
     if (e.metaKey || (e.ctrlKey && rawKey !== 'Control')) {
+        return
+    }
+    // 模态弹窗打开期间，阅读器快捷键全部让位给弹窗（Esc/Tab 由 modalManager 处理）。
+    if (hasOpenModal()) {
         return
     }
     const target = e.target as HTMLElement | null
@@ -87,7 +103,10 @@ function handleKeyboardEvent(e: any) {
         return
     }
 
-    for (const action of actionList) {
+    // 同一按键理论上只对应一个动作：即使偏好设置里存在历史重复绑定，
+    // 也只执行第一个动作，避免一次按键同时翻页/开弹窗。
+    const action = actionList[0]
+    if (action) {
         switch (action) {
         case 'goPrev':
             if (store.readingMode == 0) {
@@ -285,7 +304,22 @@ async function fetchRemoteUpdateMessage(): Promise<UpdateMessage | null> {
         return null
     }
     try {
-        const rawText = await Promise.race(requestList)
+        // 两个更新服务器是互为备份的镜像（当前配置里两个 URL 相同，也会并发发两份请求）。
+        // 不能用 Promise.race：它在「第一个请求失败」时就 reject，哪怕另一个请求随后成功，
+        // 于是网络抖动时只要有一份请求先失败，更新提示就被整体丢弃。
+        // 这里等所有请求 settle，取第一个成功的结果；全部失败才返回 null。
+        const settled = await Promise.all(
+            requestList.map(promise =>
+                promise.then(
+                    rawText => ({ ok: true as const, rawText }),
+                    () => ({ ok: false as const, rawText: '' }),
+                ),
+            ),
+        )
+        const rawText = settled.find(item => item.ok)?.rawText
+        if (typeof rawText !== 'string' || rawText.length === 0) {
+            return null
+        }
         const parsed = JSON.parse(rawText)
         return normalizeUpdateMessage(parsed)
     } catch (e) {

@@ -40,15 +40,25 @@ export const paging: Record<string, { cn: string, en: string, jp: string }> = {
         en: 'Show/hide the bottom floating pagination',
         jp: 'ボトムフローティングページネーションの表示/非表示'
     },
-    bookAnimation: {
-        cn: '换页动画',
-        en: 'Sliding animation',
-        jp: 'アニメーション'
+    paginationNav: {
+        cn: '页面导航',
+        en: 'Page navigation',
+        jp: 'ページナビゲーション'
     },
-    bookAnimationTip: {
-        cn: '开启/关闭换页时的滑动动画(测试中)',
-        en: 'show/hide the sliding animation when changing location(Beta)',
-        jp: '場所を変更するときのスライドアニメーションの表示/非表示(测试中)'
+    paginationPrev: {
+        cn: '上一页',
+        en: 'Previous page',
+        jp: '前のページ'
+    },
+    paginationNext: {
+        cn: '下一页',
+        en: 'Next page',
+        jp: '次のページ'
+    },
+    paginationPageLabel: {
+        cn: '第 {n} 页',
+        en: 'Page {n}',
+        jp: '{n} ページ'
     },
     pageTurnAnimation: {
         cn: '翻页动效',
@@ -74,16 +84,6 @@ export const paging: Record<string, { cn: string, en: string, jp: string }> = {
         cn: '无动效',
         en: 'None',
         jp: 'なし'
-    },
-    reverseFlip: {
-        cn: '反转翻页',
-        en: 'Reverse flip',
-        jp: '反転フリップ'
-    },
-    reverseFlipTip: {
-        cn: '反转翻页方向',
-        en: 'Reverse page turning direction',
-        jp: 'ページめくり方向を逆にする'
     },
     autoFlip: {
         cn: '自动翻页',

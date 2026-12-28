@@ -18,6 +18,8 @@ export enum ImgLoadStatus {
     Loading = 1,
     Error = 2,
     Loaded = 3,
+    /** 真实图还没拿到，当前显示的是缩略图占位；后台会按退避继续重试 */
+    Degraded = 4,
 }
 
 interface UsePageImageLoaderOptions {
@@ -36,14 +38,22 @@ interface UsePageImageLoaderOptions {
  * **原图不参与自动重试**：e-hentai 取原图扣 GP，不能替用户自动花。只有用户点「原图」才试。
  */
 const RETRY_ROUNDS = 2
-/** 单次取址超时。平台接口挂住时不能把整条链拖死 */
-const FETCH_TIMEOUT_MS = 12000
-/** 兜底通道（GM / fetch 拉字节）超时。这条通道原来**没有**超时，能永久挂住 */
-const DEGRADED_FETCH_TIMEOUT_MS = 15000
+/** 单次取址超时。平台接口挂住时不能把整条链拖死；wnacg 刷新签名列表也可能比较慢 */
+const FETCH_TIMEOUT_MS = 20000
+/**
+ * 兜底通道（GM / fetch 拉字节）超时。
+ * 低带宽环境（实测 ~0.02 MB/s）单张整图可能要几十秒，15s 会在图片快下完时被掐断。
+ * 现在超时会真正 abort 底层请求，所以可以放心给到 120s。
+ */
+const DEGRADED_FETCH_TIMEOUT_MS = 120000
 /** 等 `<img>` 事件的检查间隔 */
 const IMG_EVENT_TICK_MS = 3000
-/** 最多检查几次（4 × 3s = 12s）。图片要么很快出来，要么就是出不来，不必等一分钟 */
-const IMG_EVENT_MAX_TICKS = 4
+/**
+ * 最多检查几次（24 × 3s ≈ 72s）。
+ * 低带宽下 `<img>` 会长时间停在「还在下载」，原来 12s 就判失败并重发，等于反复把快下完的图掐掉。
+ * 正常图片/错误会立刻触发 load/error，这里只是防事件丢失的看门狗。
+ */
+const IMG_EVENT_MAX_TICKS = 24
 /**
  * 页面不可见时最多再等几次（2 × 3s = 6s）。
  *
@@ -77,6 +87,59 @@ const AUTO_RETRY_DELAYS = [1, 1, 2, 3, 5, 5]
 /** 退避序列用完后：固定每 5 秒重试一次，**无限重试**，不刷新页面 */
 const INFINITE_RETRY_SEC = 5
 
+/**
+ * 缩略图占位后的真实图重试间隔（秒），指数退避 + 封顶 300s。
+ *
+ * 缩略图只是占位，不是加载成功；但也不能像普通失败那样 5 秒一次——
+ * 整本几十页同时退到缩略图时，固定 5s 会立刻变成请求风暴。
+ * 每次重试成功后清零；手动刷新也会清零。
+ */
+export const DEGRADED_RETRY_DELAYS = [10, 20, 40, 80, 160, 300]
+
+/** 给各页加 0~4s 的确定性错峰，避免同一批退到缩略图的页同一秒一起重试 */
+export function getDegradedRetryDelaySec(attempt: number, index = 0): number {
+    const safeAttempt = Math.max(0, attempt)
+    const base = DEGRADED_RETRY_DELAYS[Math.min(safeAttempt, DEGRADED_RETRY_DELAYS.length - 1)]
+    const jitter = (Math.max(0, index) * 7 + safeAttempt * 11) % 5
+    return base + jitter
+}
+
+/** 停在原地时超分重试的固定间隔（与旧 setInterval 节奏一致） */
+const SUPER_RES_RETRY_INTERVAL_MS = 15000
+
+/**
+ * 共享节拍器：整本漫画所有 PageView 的「加载计时 / 自动重试倒计时 / 超分原地重试」
+ * 共用**一个** 500ms interval，替代过去每页最多 3 个独立 setInterval。
+ *
+ * 每个 loader 注册一个 tick 回调，回调内部按时间戳判断各自任务是否到期；
+ * 没有任何 loader 注册时整个 interval 自动停掉，空闲不空转。
+ * 回调集合在派发时复制一份，允许回调内部注销自己（重试触发后移除注册）。
+ */
+const SHARED_TICK_INTERVAL_MS = 500
+const sharedTickCallbacks = new Set<() => void>()
+let sharedTickTimer: number | null = null
+
+function sharedTickDispatch(): void {
+    for (const callback of [...sharedTickCallbacks]) {
+        callback()
+    }
+}
+
+function addSharedTick(callback: () => void): void {
+    sharedTickCallbacks.add(callback)
+    if (sharedTickTimer === null) {
+        sharedTickTimer = window.setInterval(sharedTickDispatch, SHARED_TICK_INTERVAL_MS)
+    }
+}
+
+function removeSharedTick(callback: () => void): void {
+    sharedTickCallbacks.delete(callback)
+    if (sharedTickCallbacks.size === 0 && sharedTickTimer !== null) {
+        window.clearInterval(sharedTickTimer)
+        sharedTickTimer = null
+    }
+}
+
 export function usePageImageLoader(options: UsePageImageLoaderOptions) {
     const { index, albumService, imgPageInfo, warmMagnifierSource, isActive, getImgElement } = options
 
@@ -100,7 +163,8 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
     /** 当前正在等 <img> 事件的那次尝试 */
     let pendingSettle: ((ok: boolean) => void) | null = null
     let watchdogTimer: number | null = null
-    let elapsedTimer: number | null = null
+    /** 加载计时是否在跑（替代旧的每页 1s setInterval，由共享节拍器驱动） */
+    let elapsedActive = false
     let attemptStartedAt = 0
     /** 本次会话起止，给状态浮层算「这一页一共花了多久」 */
     let sessionStartedAt = 0
@@ -117,9 +181,20 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
     const ownBlobUrls = new Set<string>()
     /** 自动重试倒计时（秒）；0 表示当前没有安排 */
     const autoRetrySec = ref(0)
+    /** 下次自动重试的时间戳；0 表示未安排（替代旧的 500ms setInterval） */
     let autoRetryAt = 0
-    let autoRetryTimer: number | null = null
+    /** 本次自动重试计划使用的延迟秒数，用于到期日志 */
+    let autoRetryDelaySec = 0
     let autoRetryCount = 0
+    /** 当前自动重试的类型：普通失败重开完整会话 / 缩略图占位后的后台补图 */
+    let autoRetryKind: 'error' | 'degraded' | null = null
+    let degradedRetryCount = 0
+    /** 当前正在进行的后台 blob 请求；页面卸载/手动刷新/新会话时要 abort */
+    let activeBlobAbort: AbortController | null = null
+    /** 超分原地重试的下一次时间戳；0 表示未安排（替代旧的 15s setInterval） */
+    let superResRetryDueAt = 0
+    /** 本页 tick 回调是否已注册到模块级共享节拍器 */
+    let tickRegistered = false
 
     const loadingInfo = computed(() => {
         const reloadInfo = reloadTimes.value ? `[${i18n.value.reload}-${reloadTimes.value}] ` : ''
@@ -132,6 +207,10 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         switch (curLoadStatus.value) {
             case ImgLoadStatus.Error:
                 return reloadInfo + i18n.value.loadingImgFailed + retryInfo
+            case ImgLoadStatus.Degraded: {
+                const waited = elapsedSec.value >= 3 ? ` · ${elapsedSec.value}s` : ''
+                return reloadInfo + i18n.value.loadingThumbPlaceholder + waited + retryInfo
+            }
             case ImgLoadStatus.Loaded:
                 return reloadInfo + i18n.value.imgLoaded
             case ImgLoadStatus.Waiting:
@@ -145,25 +224,110 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
     })
 
     function clearElapsedTimer() {
-        if (elapsedTimer !== null) {
-            window.clearInterval(elapsedTimer)
-            elapsedTimer = null
-        }
+        elapsedActive = false
+        syncSharedTick()
     }
 
     function clearAutoRetryTimer() {
-        if (autoRetryTimer !== null) {
-            window.clearInterval(autoRetryTimer)
-            autoRetryTimer = null
-        }
         autoRetryAt = 0
         autoRetrySec.value = 0
+        autoRetryKind = null
+        syncSharedTick()
+    }
+
+    function abortActiveBlobFetch() {
+        if (activeBlobAbort) {
+            const controller = activeBlobAbort
+            activeBlobAbort = null
+            try {
+                controller.abort()
+            } catch (e) {
+                // ignore abort error
+            }
+        }
+    }
+
+    /**
+     * 按本页当前是否还有待驱动的任务，注册 / 注销共享节拍器回调。
+     * 三类任务任一存在就保持注册：加载计时、自动重试倒计时、超分原地重试。
+     */
+    function syncSharedTick(): void {
+        const needed = elapsedActive || autoRetryAt > 0 || superResRetryDueAt > 0
+        if (needed && !tickRegistered) {
+            addSharedTick(onSharedTick)
+            tickRegistered = true
+        } else if (!needed && tickRegistered) {
+            removeSharedTick(onSharedTick)
+            tickRegistered = false
+        }
+    }
+
+    /**
+     * 共享节拍器回调：500ms 一次，按时间戳驱动本页三类周期任务。
+     * 与旧的三个独立 interval 行为对齐：
+     * - 加载计时：秒数变化时才写 ref + 上报（旧实现每秒一次）；
+     * - 自动重试：倒计时到 0 立即重开一轮（旧实现 500ms 粒度）；
+     * - 超分重试：到 15s 点后按旧守卫再试一次，并安排下一轮。
+     */
+    function onSharedTick(): void {
+        const now = Date.now()
+
+        if (elapsedActive && attemptStartedAt) {
+            const sec = Math.floor((now - attemptStartedAt) / 1000)
+            if (sec !== elapsedSec.value) {
+                elapsedSec.value = sec
+                publishPageState()
+            }
+        }
+
+        if (autoRetryAt > 0) {
+            const left = Math.ceil((autoRetryAt - now) / 1000)
+            if (left > 0) {
+                if (left !== autoRetrySec.value) {
+                    autoRetrySec.value = left
+                }
+            } else {
+                autoRetryAt = 0
+                autoRetrySec.value = 0
+                const retryKind = autoRetryKind
+                autoRetryKind = null
+                if (retryKind === 'degraded') {
+                    Logger.logText('LOADING', `degraded background retry #${degradedRetryCount} after ${autoRetryDelaySec}s`)
+                    void retryDegradedImage()
+                } else {
+                    Logger.logText('LOADING', `auto retry #${autoRetryCount} after ${autoRetryDelaySec}s`)
+                    void loadImgSrc(ImgSrcMode.Default)
+                }
+            }
+        }
+
+        if (superResRetryDueAt > 0 && now >= superResRetryDueAt) {
+            if (curLoadStatus.value !== ImgLoadStatus.Loaded) {
+                // 与旧 setInterval 一致：状态还没到 Loaded 时保留重试链，15s 后再看
+                superResRetryDueAt = Date.now() + SUPER_RES_RETRY_INTERVAL_MS
+                syncSharedTick()
+                return
+            }
+            if (!imgPageInfo.value.src || imgPageInfo.value.displaySrc) {
+                // 条件不再满足（无地址 / 已超分），停止这条重试链
+                superResRetryDueAt = 0
+                syncSharedTick()
+                return
+            }
+            superResRetryDueAt = 0
+            void upgradeBySuperResolution()
+            // 保持旧 setInterval 的固定节奏：触发后 15s 再试，直到条件不再满足
+            superResRetryDueAt = Date.now() + SUPER_RES_RETRY_INTERVAL_MS
+        }
+
+        syncSharedTick()
     }
 
     /** 用户手动重试 / 成功加载后，退避次数从头算 */
     function resetAutoRetry() {
         clearAutoRetryTimer()
         autoRetryCount = 0
+        degradedRetryCount = 0
     }
 
     /**
@@ -172,7 +336,7 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
      * 只在页面可见时安排：不可见时 `<img>` 会被 v-if 摘掉，重开也等不到事件，
      * 那种情况交给页面层的可见性重开逻辑。
      */
-    function scheduleAutoRetry() {
+    function scheduleAutoRetry(degraded = false) {
         /*
          * 这里**不能**因为当前页不在视口就放弃重试。
          * isActive 反映的是「这页是否在视口附近」，用户滚去别页时它会变成 false；
@@ -182,23 +346,24 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
          * 宁可后台多试几次，也不要让用户回来面对一个死掉的页。
          */
         clearAutoRetryTimer()
-        // 前 6 次按退避节奏，之后固定 5 秒一次、无限重试
-        const delay = autoRetryCount < AUTO_RETRY_DELAYS.length
-            ? AUTO_RETRY_DELAYS[autoRetryCount]
-            : INFINITE_RETRY_SEC
-        autoRetryCount++
+        let delay: number
+        if (degraded) {
+            delay = getDegradedRetryDelaySec(degradedRetryCount, index)
+            degradedRetryCount++
+            autoRetryKind = 'degraded'
+        } else {
+            // 前 6 次按退避节奏，之后固定 5 秒一次、无限重试
+            delay = autoRetryCount < AUTO_RETRY_DELAYS.length
+                ? AUTO_RETRY_DELAYS[autoRetryCount]
+                : INFINITE_RETRY_SEC
+            autoRetryCount++
+            autoRetryKind = 'error'
+        }
+        autoRetryDelaySec = delay
         autoRetryAt = Date.now() + delay * 1000
         autoRetrySec.value = delay
-        autoRetryTimer = window.setInterval(() => {
-            const left = Math.ceil((autoRetryAt - Date.now()) / 1000)
-            if (left > 0) {
-                autoRetrySec.value = left
-                return
-            }
-            clearAutoRetryTimer()
-            Logger.logText('LOADING', `auto retry #${autoRetryCount} after ${delay}s`)
-            void loadImgSrc(ImgSrcMode.Default)
-        }, 500)
+        // 由模块级共享节拍器在到期时触发重试，不再为每页单独建 500ms interval
+        syncSharedTick()
     }
 
     /** 每次开始一次尝试就重置计时，让提示里显示的是「这次」等了多久 */
@@ -469,23 +634,7 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
      * 兜底通道本来是最容易挂住的地方：`fetchImageObjectUrl` 内部是 GM 请求或 `fetch`，
      * 两者都可能因为代理/防盗链一直不 settle，而这里没有超时就会把整条会话挂死。
      */
-    function withTimeout<T>(task: Promise<T>, ms: number): Promise<T> {
-        return new Promise<T>((resolve, reject) => {
-            const timer = window.setTimeout(() => reject(new Error('TIMEOUT')), ms)
-            task.then(
-                (value) => {
-                    window.clearTimeout(timer)
-                    resolve(value)
-                },
-                (error) => {
-                    window.clearTimeout(timer)
-                    reject(error)
-                },
-            )
-        })
-    }
-
-    async function tryDegradedSources(sid: number, triedSrc: string | null, allowBlobChannel: boolean): Promise<boolean> {
+    async function tryDegradedSources(sid: number, triedSrc: string | null, allowBlobChannel: boolean): Promise<'loaded' | 'thumbnail' | false> {
         // 页面已经不可见了就别再发请求：兜底通道最贵（要下一次整图）
         if (!isActive()) {
             pausedByVisibility = true
@@ -494,9 +643,14 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         // 最后一次尝试是用户点名的原图时不再走 blob 通道：那等于把原图再下一次，
         // e-hentai 会重复扣 GP。缩略图是免费的，仍然可以退。
         if (triedSrc && allowBlobChannel) {
+            const controller = new AbortController()
+            activeBlobAbort = controller
             try {
                 markAttemptStart()
-                const blobUrl = await withTimeout(fetchImageObjectUrl(triedSrc), DEGRADED_FETCH_TIMEOUT_MS)
+                const blobUrl = await fetchImageObjectUrl(triedSrc, {
+                    timeoutMs: DEGRADED_FETCH_TIMEOUT_MS,
+                    signal: controller.signal,
+                })
                 if (sid !== sessionId) {
                     URL.revokeObjectURL(blobUrl)
                     return false
@@ -504,16 +658,23 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
                 ownBlobUrls.add(blobUrl)
                 Logger.logText('LOADING', 'img tag failed, retrying through GM blob channel')
                 if (await presentDisplaySrc(blobUrl)) {
-                    return true
+                    return 'loaded'
                 }
                 releaseDisplaySrc()
             } catch (e) {
+                if (sid !== sessionId) {
+                    return false
+                }
                 failReason = describeFetchError(e)
                 Logger.logText('LOADING', `blob channel failed: ${failReason}`)
+            } finally {
+                if (activeBlobAbort === controller) {
+                    activeBlobAbort = null
+                }
             }
         }
 
-        if (pausedByVisibility) {
+        if (pausedByVisibility || sid !== sessionId) {
             return false
         }
 
@@ -521,7 +682,7 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         if (thumb && thumb !== triedSrc) {
             Logger.logText('LOADING', 'falling back to thumbnail')
             if (await presentDisplaySrc(thumb)) {
-                return true
+                return 'thumbnail'
             }
             releaseDisplaySrc()
             if (!failReason) {
@@ -531,9 +692,9 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         return false
     }
 
-    async function presentDisplaySrc(src: string): Promise<boolean> {
+    async function presentDisplaySrc(src: string, status: ImgLoadStatus = ImgLoadStatus.Loading): Promise<boolean> {
         storeAction.setImgPageInfoDisplaySrc(index, src)
-        curLoadStatus.value = ImgLoadStatus.Loading
+        curLoadStatus.value = status
         // 兜底通道同样要过比例关（在 waitImageSettled 的判定入口里做）：blob 拉的是
         // 同一个（可能就已经是错的）地址，缩略图万一指向别的页也是同一个症状
         return await waitImageSettled()
@@ -633,13 +794,29 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
                     Logger.logText('LOADING', 'session paused before degraded fallback (page invisible)')
                     return
                 }
-                if (recovered) {
+                if (recovered === 'loaded') {
                     curLoadStatus.value = ImgLoadStatus.Loaded
                     autoRetryQueue.value = []
+                    isAutoRetryExhausted.value = false
+                    failReason = ''
+                    resetAutoRetry()
                     message.value = ''
                     sessionFinishedAt = Date.now()
                     Logger.logText('LOADING', `recovered by fallback channel after ${reloadTimes.value} attempts`)
                     afterImageLoaded()
+                    publishPageState()
+                    return
+                }
+                if (recovered === 'thumbnail') {
+                    // 缩略图只是占位，绝不能当成 Loaded 结束：否则真实图永远不会再被换回来。
+                    // 保持 Degraded 状态，后台按指数退避继续拉真实图，成功后再替换 displaySrc。
+                    curLoadStatus.value = ImgLoadStatus.Degraded
+                    autoRetryQueue.value = []
+                    isAutoRetryExhausted.value = false
+                    message.value = ''
+                    sessionFinishedAt = Date.now()
+                    Logger.logText('LOADING', `thumbnail placeholder shown after ${reloadTimes.value} attempts; schedule background retry`)
+                    scheduleAutoRetry(true)
                     publishPageState()
                     return
                 }
@@ -691,6 +868,7 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
                 curLoadStatus.value = ImgLoadStatus.Loaded
                 autoRetryQueue.value = []
                 isAutoRetryExhausted.value = false
+                failReason = ''
                 resetAutoRetry()
                 message.value = ''
                 sessionFinishedAt = Date.now()
@@ -710,8 +888,161 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         }
     }
 
+    /**
+     * 缩略图占位后的后台补图重试。
+     *
+     * 不像普通会话那样清掉 displaySrc 再重新挂 `<img>`：这里保持缩略图在页面上，
+     * 用 GM/fetch 通道在后台拉真实图；拉到了再替换 displaySrc，失败则保持 Degraded
+     * 并按指数退避安排下一次。期间任何新会话、手动刷新或卸载都会 abort 在途请求。
+     */
+    async function retryDegradedImage(): Promise<void> {
+        if (isSessionRunning.value || curLoadStatus.value !== ImgLoadStatus.Degraded) {
+            return
+        }
+        if (!isActive()) {
+            scheduleAutoRetry(true)
+            return
+        }
+        const sid = ++sessionId
+        abortActiveBlobFetch()
+        isSessionRunning.value = true
+        pausedByVisibility = false
+        isAutoRetryExhausted.value = false
+        clearAutoRetryTimer()
+        message.value = ''
+        markAttemptStart()
+        elapsedActive = true
+        syncSharedTick()
+        publishPageState()
+        let controller: AbortController | null = null
+        let succeeded = false
+        try {
+            const src = await requestImgSrc(ImgSrcMode.Default)
+            if (sid !== sessionId) {
+                return
+            }
+            if (!src) {
+                if (!failReason) {
+                    failReason = 'fetch failed'
+                }
+                scheduleAutoRetry(true)
+                return
+            }
+            // 保留 displaySrc（缩略图），只更新真实地址，供下载/换源/后续重试使用
+            if (imgPageInfo.value.src !== src) {
+                storeAction.setImgPageInfoSrc(index, src)
+            }
+            reloadTimes.value++
+            controller = new AbortController()
+            activeBlobAbort = controller
+            const blobUrl = await fetchImageObjectUrl(src, {
+                timeoutMs: DEGRADED_FETCH_TIMEOUT_MS,
+                signal: controller.signal,
+            })
+            if (activeBlobAbort === controller) {
+                activeBlobAbort = null
+            }
+            if (sid !== sessionId) {
+                URL.revokeObjectURL(blobUrl)
+                return
+            }
+            if (!isActive()) {
+                URL.revokeObjectURL(blobUrl)
+                pausedByVisibility = true
+                scheduleAutoRetry(true)
+                return
+            }
+            ownBlobUrls.add(blobUrl)
+            Logger.logText('LOADING', 'degraded thumbnail: real image fetched, replacing placeholder')
+            const ok = await presentDisplaySrc(blobUrl, ImgLoadStatus.Degraded)
+            if (sid !== sessionId) {
+                return
+            }
+            if (ok) {
+                succeeded = true
+                curLoadStatus.value = ImgLoadStatus.Loaded
+                autoRetryQueue.value = []
+                isAutoRetryExhausted.value = false
+                failReason = ''
+                resetAutoRetry()
+                message.value = ''
+                sessionFinishedAt = Date.now()
+                Logger.logText('LOADING', `thumbnail replaced by real image (${reloadTimes.value} attempts)`)
+                afterImageLoaded()
+                return
+            }
+            // blob 的像素被比例校验拒绝，或看门狗没等到事件：丢弃并恢复缩略图占位
+            releaseDisplaySrc()
+            await ensureDegradedThumbnail()
+            if (sid !== sessionId) {
+                return
+            }
+            if (!failReason) {
+                failReason = 'blob image rejected'
+            }
+            if (curLoadStatus.value === ImgLoadStatus.Degraded) {
+                scheduleAutoRetry(true)
+            } else {
+                scheduleAutoRetry(false)
+            }
+        } catch (e) {
+            if (sid !== sessionId) {
+                return
+            }
+            if (controller && activeBlobAbort === controller) {
+                activeBlobAbort = null
+            }
+            failReason = describeFetchError(e)
+            Logger.logText('LOADING', `degraded background retry failed: ${failReason}`)
+            await ensureDegradedThumbnail()
+            if (sid !== sessionId) {
+                return
+            }
+            if (curLoadStatus.value === ImgLoadStatus.Degraded) {
+                scheduleAutoRetry(true)
+            } else {
+                scheduleAutoRetry(false)
+            }
+        } finally {
+            if (controller && activeBlobAbort === controller) {
+                activeBlobAbort = null
+            }
+            if (sid === sessionId) {
+                isSessionRunning.value = false
+                clearElapsedTimer()
+                elapsedSec.value = 0
+                if (succeeded) {
+                    sessionFinishedAt = Date.now()
+                }
+                publishPageState()
+            }
+        }
+    }
+
+    /** 后台补图失败后恢复缩略图占位；切回缩略图也走 waiter，避免 loaded() 把 Degraded 误写成 Loaded */
+    async function ensureDegradedThumbnail(): Promise<void> {
+        const thumb = store.thumbInfos[index]?.src || ''
+        if (!thumb) {
+            releaseDisplaySrc()
+            curLoadStatus.value = ImgLoadStatus.Error
+            return
+        }
+        if (imgPageInfo.value.displaySrc === thumb) {
+            curLoadStatus.value = ImgLoadStatus.Degraded
+            return
+        }
+        const ok = await presentDisplaySrc(thumb, ImgLoadStatus.Degraded)
+        if (ok) {
+            curLoadStatus.value = ImgLoadStatus.Degraded
+        } else {
+            releaseDisplaySrc()
+            curLoadStatus.value = ImgLoadStatus.Error
+        }
+    }
+
     function startSession(mode: ImgSrcMode): Promise<void> {
         const sid = ++sessionId
+        abortActiveBlobFetch()
         // 让上一个会话的等待者立刻出队（它回来时看到 sid 变了会自动退出）
         settlePending(false)
         failReason = ''
@@ -732,13 +1063,9 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         sessionStartedAt = Date.now()
         sessionFinishedAt = 0
         markAttemptStart()
-        clearElapsedTimer()
-        elapsedTimer = window.setInterval(() => {
-            if (attemptStartedAt) {
-                elapsedSec.value = Math.round((Date.now() - attemptStartedAt) / 1000)
-                publishPageState()
-            }
-        }, 1000)
+        // 加载计时交给模块级共享节拍器（500ms 粒度，秒数变化时才推送）
+        elapsedActive = true
+        syncSharedTick()
         publishPageState()
         // 会话结束（无论成败）都要收掉「正在跑」标记：这个标记是页面判断
         // 「要不要重新拉一次」的唯一依据，漏清就会永久停在加载中
@@ -811,6 +1138,39 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         publishPageState()
     }
 
+    /*
+     * 同一张图的本地副本只取一次。
+     *
+     * 取副本有两个触发点：开启超分（watch）和图片 loaded()。
+     * 打开超分时页面上已经显示出来的图，这两个事件可能前后脚都来；
+     * 而下面 `info.localBlobSrc` 的判空发生在 await 之前，挡不住已经在飞的那一次。
+     * 结果同一页被下载两遍、泄漏一个 blob URL，`imgReloadKey` 被加两次让 <img>
+     * 重建两次——表现就是「开着超分加载时偶尔黑底」。
+     * 这里按 src 记住进行中的请求：同址直接复用，换页/换源（src 变了）不拦。
+     */
+    let pendingLocalBlob: { src: string, promise: Promise<void> } | null = null
+
+    function ensureLocalBlobSrc(): Promise<void> {
+        const info = imgPageInfo.value
+        if (!store.superResEnabled || !info || info.localBlobSrc || info.displaySrc) {
+            return Promise.resolve()
+        }
+        const original = info.src
+        if (!original || original.startsWith('blob:') || original.startsWith('data:')) {
+            return Promise.resolve()
+        }
+        if (pendingLocalBlob && pendingLocalBlob.src === original) {
+            return pendingLocalBlob.promise
+        }
+        const promise = fetchLocalBlob(original).then(() => {
+            if (pendingLocalBlob && pendingLocalBlob.src === original) {
+                pendingLocalBlob = null
+            }
+        })
+        pendingLocalBlob = { src: original, promise }
+        return promise
+    }
+
     /**
      * 取一份原图的本地 blob 副本，供显示和超分共用。
      *
@@ -820,18 +1180,7 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
      *
      * 只在开启超分时才做，关闭超分时加载行为和以前完全一样。
      */
-    async function ensureLocalBlobSrc(): Promise<void> {
-        if (!store.superResEnabled) {
-            return
-        }
-        const info = imgPageInfo.value
-        if (!info || info.localBlobSrc) {
-            return
-        }
-        const original = info.src
-        if (!original || original.startsWith('blob:') || original.startsWith('data:')) {
-            return
-        }
+    async function fetchLocalBlob(original: string): Promise<void> {
         try {
             const blobUrl = await fetchImageObjectUrl(original)
             // 期间可能换页/换源/关掉超分，过期结果直接丢弃
@@ -871,27 +1220,17 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         },
     )
 
-    /*
-     * 中途打开超分：已经显示出来的页还没有本地副本，补一份。
-     *
-     * 这些页的图已经用 no-cors 方式加载过，缓存里那份 fetch 读不到，
-     * 只能真的再请求一次——代价是当前可见的几页各多下载一遍。
-     * 只对挂载中的页生效（v-if 控制的那些），翻过去的页等重新进入视口时自然补上。
-     */
-    watch(
-        () => store.superResEnabled,
-        (enabled) => {
-            if (enabled) {
-                void ensureLocalBlobSrc()
-            }
-        },
-    )
-
     function loaded(e?: Event) {
         if (e && isStaleEvent(e)) {
             return
         }
-        syncHeightOfWidthFromImage()
+        const display = imgPageInfo.value.displaySrc || ''
+        const thumb = store.thumbInfos[index]?.src || ''
+        const isThumbPlaceholder = !!display && display === thumb
+        // 缩略图占位不是真实图，不能拿它的低分辨率尺寸去覆盖真实宽高比
+        if (!isThumbPlaceholder) {
+            syncHeightOfWidthFromImage()
+        }
         // 开启超分时顺手取一份本地副本；换成 blob 后 <img> 会再触发一次 loaded，
         // 那一次超分才真正读得到像素（第一次因为跨域会被跳过）
         void ensureLocalBlobSrc()
@@ -901,6 +1240,16 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
             curLoadStatus.value = ImgLoadStatus.Error
             return
         }
+        if (isThumbPlaceholder) {
+            // 缩略图 load 事件（包括页面滚回来重挂 <img> 时）绝不能把状态写成 Loaded：
+            // 否则会清掉后台重试，又回到“只显示缩略图且不再重试”的老问题。
+            curLoadStatus.value = ImgLoadStatus.Degraded
+            if (!hasWaiter && !isSessionRunning.value && autoRetryAt === 0) {
+                scheduleAutoRetry(true)
+            }
+            publishPageState()
+            return
+        }
         if (hasWaiter) {
             // 会话会接着写成功状态并触发超分，这里别重复做一遍
             return
@@ -908,6 +1257,7 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         curLoadStatus.value = ImgLoadStatus.Loaded
         autoRetryQueue.value = []
         isAutoRetryExhausted.value = false
+        failReason = ''
         resetAutoRetry()
         sessionFinishedAt = Date.now()
         afterImageLoaded()
@@ -931,10 +1281,36 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
     }
 
     /**
+     * 同一页同一原图的超分升级在途去重。
+     *
+     * loaded()、可见性 watch、原地重试、PageView 可见性补触发可能前后脚调用
+     * upgradeBySuperResolution；服务层虽有 pending 去重，这里再挡一层，
+     * 省掉重复的守卫检查、getImgElement 与 prefetchNeighborPages 邻居预取扇出。
+     * 换源（src 变化）或上一次结束后不拦。
+     */
+    let pendingSuperRes: { src: string, promise: Promise<void> } | null = null
+
+    function upgradeBySuperResolution(): Promise<void> {
+        const src = imgPageInfo.value?.src || ''
+        if (pendingSuperRes && pendingSuperRes.src === src) {
+            return pendingSuperRes.promise
+        }
+        const promise = runUpgradeBySuperResolution().finally(() => {
+            if (pendingSuperRes && pendingSuperRes.src === src) {
+                pendingSuperRes = null
+            }
+        })
+        if (src) {
+            pendingSuperRes = { src, promise }
+        }
+        return promise
+    }
+
+    /**
      * 超分：先把原图正常显示出来，再在后台算超分版本，算完替换 displaySrc。
      * 不阻塞首屏，也不改 `src`（原图地址要留给预取/换源/下载用）。
      */
-    async function upgradeBySuperResolution() {
+    async function runUpgradeBySuperResolution() {
         if (!store.superResEnabled) {
             return
         }
@@ -1008,12 +1384,9 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
      * 就再也没有东西把它拉回来——表现就是「这一页等了很久还是原图」。
      * 所以只要这页在窗口内且还没超分，就定期再试一次。
      */
-    let superResRetryTimer = 0
     function clearSuperResRetry(): void {
-        if (superResRetryTimer) {
-            window.clearInterval(superResRetryTimer)
-            superResRetryTimer = 0
-        }
+        superResRetryDueAt = 0
+        syncSharedTick()
     }
 
     /**
@@ -1055,16 +1428,9 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         if (!imgPageInfo.value.src || imgPageInfo.value.displaySrc) {
             return
         }
-        superResRetryTimer = window.setInterval(() => {
-            if (curLoadStatus.value !== ImgLoadStatus.Loaded) {
-                return
-            }
-            if (!imgPageInfo.value.src || imgPageInfo.value.displaySrc) {
-                clearSuperResRetry()
-                return
-            }
-            void upgradeBySuperResolution()
-        }, 15000)
+        // 由模块级共享节拍器在 15s 到期时触发（见 onSharedTick）
+        superResRetryDueAt = Date.now() + SUPER_RES_RETRY_INTERVAL_MS
+        syncSharedTick()
     }
 
     watch(isInSuperResView, (inside) => {
@@ -1108,15 +1474,29 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
     onUnmounted(() => {
         // 组件没了就别再等事件了，否则看门狗会一直空转
         sessionId++
+        abortActiveBlobFetch()
         settlePending(false)
+        isSessionRunning.value = false
+        if (curLoadStatus.value === ImgLoadStatus.Loading) {
+            curLoadStatus.value = ImgLoadStatus.Waiting
+        }
         clearElapsedTimer()
+        elapsedSec.value = 0
         clearAutoRetryTimer()
         /*
-         * 15 秒一次的「离开焦点页后仍再试一次超分」定时器也必须清。
+         * 15 秒一次的「离开焦点页后仍再试一次超分」重试也必须停。
          * 滚动模式下 PageView 会被反复回收重建，漏掉它每回收一页就留下一个
-         * 仍在跑的定时器，继续往超分队列里塞已经不可见的页，白占 GPU。
+         * 仍在跑的共享节拍注册，继续往超分队列里塞已经不可见的页，白占 GPU。
          */
         clearSuperResRetry()
+        // 显式从模块级共享节拍器注销，避免残留标志导致回调 / 定时器泄漏
+        if (tickRegistered) {
+            removeSharedTick(onSharedTick)
+            tickRegistered = false
+        }
+        pendingSuperRes = null
+        // 卸载时把快照里的 running 收掉，否则整本进度里的「正在加载」会一直是旧的页数
+        publishPageState()
         for (const url of ownBlobUrls) {
             URL.revokeObjectURL(url)
         }
@@ -1131,7 +1511,7 @@ export function usePageImageLoader(options: UsePageImageLoaderOptions) {
         if (!isActive()) {
             return
         }
-        if (curLoadStatus.value === ImgLoadStatus.Error) {
+        if (curLoadStatus.value === ImgLoadStatus.Error || curLoadStatus.value === ImgLoadStatus.Degraded) {
             void getNewImgSrc(ImgSrcMode.Default)
         }
     })

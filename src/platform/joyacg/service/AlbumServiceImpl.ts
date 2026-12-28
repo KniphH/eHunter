@@ -176,8 +176,11 @@ export class JoyAcgAlbumServiceImpl implements AlbumService {
 /**
  * 收集正文图片。
  *
- * 只认 nhentai gallery 的路径：站点自己的图标、二维码、以及其它 wp.com 代理的
- * 广告图都在同一批 <img> 里，不加这个过滤会把它们当成漫画页。
+ * 只认 gallery 数字路径（/galleries/<id>/）：站点自己的图标、二维码、以及其它
+ * wp.com 代理的广告图都在同一批 <img> 里，不加这个过滤会把它们当成漫画页。
+ * 现网正文图走 WordPress 代理，地址是 i*.wp.com/supercdn.site/galleries/<id>/N.webp，
+ * 原始 nhentai 域名已不出现在 img 地址里，所以不能再按 nhentai.net 主机名过滤，
+ * 否则一张正文图都收不到（init 直接报 No comic images found）。
  */
 function collectImageSources(): Array<{ src: string, heightOfWidth: number }> {
     const result: Array<{ src: string, heightOfWidth: number }> = []
@@ -185,7 +188,7 @@ function collectImageSources(): Array<{ src: string, heightOfWidth: number }> {
     const imgs = Array.from(document.querySelectorAll('img'))
     for (const img of imgs) {
         const raw = img.getAttribute('data-src') || img.getAttribute('src') || ''
-        if (!/nhentai\.net\/galleries\//i.test(raw)) {
+        if (!/\/galleries\/\d+\//i.test(raw)) {
             continue
         }
         // 统一去掉 wp.com 代理前缀会是另一套 URL，这里保留原样，直接交给请求层

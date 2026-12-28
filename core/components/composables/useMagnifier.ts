@@ -36,7 +36,9 @@ export function useMagnifier(options: UseMagnifierOptions) {
     const pointerX = ref(0)
     const pointerY = ref(0)
     const hasPointerInView = ref(false)
-    const lensSide = ref<'left' | 'right'>('right')
+    // lensSide 只在定位计算内部使用，不进模板 / 不对外暴露，用普通变量即可，
+    // 避免每次 mousemove 都写一次响应式 ref。
+    let lensSide: 'left' | 'right' = 'right'
     const lensX = ref(0)
     const lensY = ref(0)
     const lensWarmState = ref<'pending' | 'ready'>('pending')
@@ -44,6 +46,18 @@ export function useMagnifier(options: UseMagnifierOptions) {
     const showPendingIndicator = ref(false)
     const pendingRevealTimerId = ref<number | null>(null)
     const magnifierWarmToken = ref(0)
+
+    /**
+     * 页面矩形的响应式快照：两个 style computed 直接读它，
+     * 不在渲染期调用 getBoundingClientRect（那会强制同步布局）。
+     * 每次定位 / 绘制只查一次 DOM，同一批同步调用内复用。
+     */
+    const pageRect = ref<DOMRect | null>(null)
+    let rectBatchDepth = 0
+    let rectBatch: DOMRect | null = null
+    /** mousemove 合并到 rAF：一帧内多次事件只做一次定位 + 绘制 */
+    let pointerFrameId: number | null = null
+    let pendingPointer: { x: number, y: number } | null = null
 
     const focusBoxSize = computed(() => magnifierAreaSize.value)
     const lensSize = computed(() => magnifierAreaSize.value * magnifierZoom.value)
@@ -60,8 +74,47 @@ export function useMagnifier(options: UseMagnifierOptions) {
         return showMagnifierLens.value && lensWarmState.value === 'pending' && showPendingIndicator.value
     })
 
+    /**
+     * 供 style computed 使用：只读响应式快照，不在渲染期触发同步布局。
+     * 快照由 refreshPageRect() 在每帧定位 / 外部缩放时刷新。
+     */
     function getPageRect() {
-        return pageViewRef.value?.getBoundingClientRect() || null
+        return pageRect.value
+    }
+
+    /**
+     * 查一次页面矩形并同步到 pageRect；同一批同步调用（定位 → 绘制）内复用，
+     * 避免一帧内重复 getBoundingClientRect。矩形没变就不写 ref，
+     * 避免 style computed 无意义重算。
+     */
+    function refreshPageRect(): DOMRect | null {
+        if (rectBatchDepth > 0 && rectBatch) {
+            return rectBatch
+        }
+        const rect = pageViewRef.value?.getBoundingClientRect() || null
+        rectBatch = rect
+        const prev = pageRect.value
+        if (rect && prev && rect.left === prev.left && rect.top === prev.top
+            && rect.width === prev.width && rect.height === prev.height) {
+            // 位置 / 尺寸都没变，保留旧引用，不触发 computed
+        } else {
+            pageRect.value = rect
+        }
+        return rect
+    }
+
+    function beginRectBatch() {
+        if (rectBatchDepth === 0) {
+            rectBatch = null
+        }
+        rectBatchDepth++
+    }
+
+    function endRectBatch() {
+        rectBatchDepth = Math.max(0, rectBatchDepth - 1)
+        if (rectBatchDepth === 0) {
+            rectBatch = null
+        }
     }
 
     const focusIndicatorStyle = computed(() => {
@@ -159,7 +212,7 @@ export function useMagnifier(options: UseMagnifierOptions) {
     function renderMagnifierCanvas() {
         const canvas = magnifierCanvasRef.value
         const imgEl = imgRef.value
-        const rect = getPageRect()
+        const rect = refreshPageRect()
         if (!canvas || !imgEl || !rect || !magnifierReady.value) {
             return
         }
@@ -201,32 +254,50 @@ export function useMagnifier(options: UseMagnifierOptions) {
     }
 
     function updateLensPosition() {
-        const rect = getPageRect()
-        if (!rect) {
-            return
-        }
-        const viewportPadding = 8
-        const localPointerX = clamp(pointerX.value - rect.left, 0, rect.width)
-        const localPointerY = clamp(pointerY.value - rect.top, 0, rect.height)
-        const focusHalf = focusBoxSize.value / 2
-        const rightCandidate = localPointerX + focusHalf + lensGap
-        const leftCandidate = localPointerX - focusHalf - lensGap - lensSize.value
-        const rightOverflowViewport = rect.left + rightCandidate + lensSize.value > window.innerWidth - viewportPadding
-        const leftOverflowViewport = rect.left + leftCandidate < viewportPadding
+        // 定位 + 绘制共用同一次 rect 查询（renderMagnifierCanvas 嵌套在本批内）
+        beginRectBatch()
+        try {
+            const rect = refreshPageRect()
+            if (!rect) {
+                return
+            }
+            const viewportPadding = 8
+            const localPointerX = clamp(pointerX.value - rect.left, 0, rect.width)
+            const localPointerY = clamp(pointerY.value - rect.top, 0, rect.height)
+            const focusHalf = focusBoxSize.value / 2
+            const rightCandidate = localPointerX + focusHalf + lensGap
+            const leftCandidate = localPointerX - focusHalf - lensGap - lensSize.value
+            const rightOverflowViewport = rect.left + rightCandidate + lensSize.value > window.innerWidth - viewportPadding
+            const leftOverflowViewport = rect.left + leftCandidate < viewportPadding
 
-        if (rightOverflowViewport && !leftOverflowViewport) {
-            lensSide.value = 'left'
-        } else {
-            lensSide.value = 'right'
-        }
+            if (rightOverflowViewport && !leftOverflowViewport) {
+                lensSide = 'left'
+            } else {
+                lensSide = 'right'
+            }
 
-        lensX.value = lensSide.value === 'right' ? rightCandidate : leftCandidate
-        const topCandidate = localPointerY - lensSize.value / 2
-        const minLensY = viewportPadding - rect.top
-        const maxLensY = window.innerHeight - viewportPadding - rect.top - lensSize.value
-        lensY.value = clamp(topCandidate, Math.min(minLensY, maxLensY), Math.max(minLensY, maxLensY))
-        if (lensWarmState.value === 'ready') {
-            renderMagnifierCanvas()
+            const candidateX = lensSide === 'right' ? rightCandidate : leftCandidate
+            // 与 Y 轴一致：镜头比可用空间宽、或左右两侧都放不下时（高 zoom + 大 area，
+            // 例如 lensSize=750 且指针居中），把 X 也钳回视口内；否则默认选右侧会让
+            // 镜头整体跑出屏幕右缘。镜头宽于视口时退化为贴左显示，至少保证可见。
+            const minLensX = viewportPadding - rect.left
+            const maxLensX = window.innerWidth - viewportPadding - rect.left - lensSize.value
+            const nextLensX = clamp(candidateX, Math.min(minLensX, maxLensX), Math.max(minLensX, maxLensX))
+            if (lensX.value !== nextLensX) {
+                lensX.value = nextLensX
+            }
+            const topCandidate = localPointerY - lensSize.value / 2
+            const minLensY = viewportPadding - rect.top
+            const maxLensY = window.innerHeight - viewportPadding - rect.top - lensSize.value
+            const nextLensY = clamp(topCandidate, Math.min(minLensY, maxLensY), Math.max(minLensY, maxLensY))
+            if (lensY.value !== nextLensY) {
+                lensY.value = nextLensY
+            }
+            if (lensWarmState.value === 'ready') {
+                renderMagnifierCanvas()
+            }
+        } finally {
+            endRectBatch()
         }
     }
 
@@ -234,17 +305,43 @@ export function useMagnifier(options: UseMagnifierOptions) {
         hasPointerInView.value = false
     }
 
+    /** 帧回调：用本帧最后一个坐标做一次定位 + 绘制，合并高刷屏 / 合成事件 */
+    function flushPointerFrame() {
+        pointerFrameId = null
+        const point = pendingPointer
+        pendingPointer = null
+        if (!point || !isDesktopPointer.value || !magnifierEnabled.value) {
+            return
+        }
+        if (pointerX.value !== point.x) {
+            pointerX.value = point.x
+        }
+        if (pointerY.value !== point.y) {
+            pointerY.value = point.y
+        }
+        if (!hasPointerInView.value) {
+            hasPointerInView.value = true
+        }
+        updateLensPosition()
+    }
+
     function onMouseMove(e: MouseEvent) {
         if (!isDesktopPointer.value || !magnifierEnabled.value) {
             return
         }
-        pointerX.value = e.clientX
-        pointerY.value = e.clientY
-        hasPointerInView.value = true
-        updateLensPosition()
+        pendingPointer = { x: e.clientX, y: e.clientY }
+        if (pointerFrameId === null) {
+            pointerFrameId = requestAnimationFrame(flushPointerFrame)
+        }
     }
 
     function onMouseLeave() {
+        // 离开时取消尚未执行的帧，避免旧坐标把放大镜又显示出来
+        if (pointerFrameId !== null) {
+            cancelAnimationFrame(pointerFrameId)
+            pointerFrameId = null
+        }
+        pendingPointer = null
         hideMagnifierPointerArtifacts()
     }
 
@@ -255,8 +352,17 @@ export function useMagnifier(options: UseMagnifierOptions) {
             void warmMagnifierSource(imgSrc.value)
         }
         if (!enabled) {
+            // 关闭时取消尚未执行的定位帧，避免旧坐标把放大镜又画出来
+            if (pointerFrameId !== null) {
+                cancelAnimationFrame(pointerFrameId)
+                pointerFrameId = null
+            }
+            pendingPointer = null
             hideMagnifierPointerArtifacts()
         }
+        // 开启时不主动量矩形：放大镜要等指针进入（hasPointerInView）才显示，
+        // 而首个 pointer 帧的 updateLensPosition 会先 refreshPageRect 再写样式，
+        // 避免给每个 PageView 的挂载 / 会话恢复额外增加一次 getBoundingClientRect。
     }
 
     function onMagnifierToggleSync(e: CustomEvent<{ enabled?: boolean }>) {
@@ -315,6 +421,11 @@ export function useMagnifier(options: UseMagnifierOptions) {
 
     onBeforeUnmount(() => {
         clearPendingRevealTimer()
+        if (pointerFrameId !== null) {
+            cancelAnimationFrame(pointerFrameId)
+            pointerFrameId = null
+        }
+        pendingPointer = null
         document.removeEventListener('ehunter:magnifier-toggle', onMagnifierToggleSync as EventListener)
     })
 

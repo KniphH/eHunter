@@ -19,7 +19,7 @@ const welcomeInstructionTemplate: Record<SupportedLang, string> = {
 
 4.\`滚动\`模式下，支持\`A\`. \`D\`, \`Left(左)\`和\`Right(右)\`键翻页。
 
-5.\`书页\`模式下，点击屏幕下方翻下一页，点击屏幕上方翻到上一页。支持\`A\`. \`D\`, \`Left(左)\`, \`Right(右)\`键翻页，也可以用鼠标滚轮翻页。
+5.\`书页\`模式下，点击屏幕右侧翻下一页，点击屏幕左侧翻到上一页（中间区域留空，避免误触）。支持\`A\`. \`D\`, \`Left(左)\`, \`Right(右)\`键翻页，也可以用鼠标滚轮翻页。
 
 6.\`分卷页数\`对性能要求较高，请不要设置过高，可能会导致卡顿。
 
@@ -42,7 +42,7 @@ const welcomeInstructionTemplate: Record<SupportedLang, string> = {
 
 4.In \`Scroll\` mode, you can turn pages with \`A\`, \`D\`, \`Left\`, and \`Right\`.
 
-5.In \`Book\` mode, click the lower part of the screen to go to the next page, and click the upper part to go to the previous page. You can also turn pages with \`A\`, \`D\`, \`Left\`, and \`Right\`, or use the mouse wheel.
+5.In \`Book\` mode, click the right side of the screen to go to the next page and the left side to go to the previous page (the middle is left empty to avoid mis-taps). You can also turn pages with \`A\`, \`D\`, \`Left\`, and \`Right\`, or use the mouse wheel.
 
 6.\`Volume size\` has relatively high performance requirements. Avoid setting it too high, or the reader may lag.
 
@@ -65,7 +65,7 @@ const welcomeInstructionTemplate: Record<SupportedLang, string> = {
 
 4.\`スクロール\`モードでは、\`A\`、\`D\`、\`Left\`、\`Right\`キーでページをめくれます。
 
-5.\`ブック\`モードでは、画面下部をクリックすると次のページ、画面上部をクリックすると前のページに移動します。\`A\`、\`D\`、\`Left\`、\`Right\`キー、またはマウスホイールでもページをめくれます。
+5.\`ブック\`モードでは、画面右側をクリックすると次のページ、左側をクリックすると前のページに移動します（中央は誤操作防止のため空いています）。\`A\`、\`D\`、\`Left\`、\`Right\`キー、またはマウスホイールでもページをめくれます。
 
 6.\`分巻ページ数\`はパフォーマンス負荷が高いため、上げすぎると動作が重くなる場合があります。
 

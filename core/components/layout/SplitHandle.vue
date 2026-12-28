@@ -2,14 +2,24 @@
   <div
     class="split-handle"
     :class="[orientation, { active }]"
+    role="separator"
+    :aria-orientation="orientation === 'vertical' ? 'vertical' : 'horizontal'"
+    :aria-label="ariaLabel"
+    aria-valuemin="60"
+    aria-valuemax="520"
+    :aria-valuenow="ariaValueNow"
+    tabindex="0"
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"
     @pointerup="onPointerUp"
     @pointercancel="onPointerCancel"
+    @keydown="onKeydown"
     @mouseenter="emit('hover-change', true)"
     @mouseleave="emit('hover-change', false)"
+    @focus="emit('hover-change', true)"
+    @blur="emit('hover-change', false)"
   >
-    <div class="grip"></div>
+    <div class="grip" aria-hidden="true"></div>
   </div>
 </template>
 
@@ -20,12 +30,16 @@ import { createGestureActivator, type GestureStartPayload } from '../../utils/la
 const props = withDefaults(defineProps<{
     orientation: 'vertical' | 'horizontal'
     longPressMs?: number
+    ariaLabel?: string
+    ariaValueNow?: number
 }>(), {
     longPressMs: 500,
+    ariaLabel: 'Resize panel',
 })
 
 const emit = defineEmits<{
     (e: 'resize-start', payload: GestureStartPayload): void
+    (e: 'resize-step', delta: number): void
     (e: 'hover-change', val: boolean): void
 }>()
 
@@ -56,14 +70,37 @@ function onPointerMove(event: PointerEvent) {
     activator.onPointerMove(event)
 }
 
-function onPointerUp() {
+function onPointerUp(event?: PointerEvent) {
+    if (event) {
+        const target = event.currentTarget as HTMLElement | null
+        if (target && target.hasPointerCapture?.(event.pointerId)) {
+            target.releasePointerCapture(event.pointerId)
+        }
+    }
     resetActiveState()
     activator.onPointerUp()
 }
 
-function onPointerCancel() {
+function onPointerCancel(event?: PointerEvent) {
+    if (event) {
+        const target = event.currentTarget as HTMLElement | null
+        if (target && target.hasPointerCapture?.(event.pointerId)) {
+            target.releasePointerCapture(event.pointerId)
+        }
+    }
     resetActiveState()
     activator.onPointerCancel()
+}
+
+function onKeydown(event: KeyboardEvent) {
+    const step = event.shiftKey ? 48 : 24
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        emit('resize-step', -step)
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+        event.preventDefault()
+        emit('resize-step', step)
+    }
 }
 
 window.addEventListener('pointerup', resetActiveState)
@@ -103,15 +140,15 @@ onUnmounted(() => {
   &.vertical .grip {
     top: 0;
     bottom: 0;
-    left: -5px;
-    width: 10px;
+    left: -10px;
+    width: 20px;
     cursor: col-resize;
   }
   &.horizontal .grip {
     left: 0;
     right: 0;
-    top: -5px;
-    height: 10px;
+    top: -10px;
+    height: 20px;
     cursor: row-resize;
   }
   &.active .grip,

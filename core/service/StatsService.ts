@@ -45,6 +45,8 @@ export interface RenderSample {
     /** 输出字节数（编码之后） */
     bytes: number
     passes: number
+    /** 因输入过大降级跳过的 pass 数（放大 pass + 依赖 pass），正常渲染为 0 */
+    skippedPasses: number
     /** 拉原图的网络耗时。之前没记，导致「合计」比三段之和多出好几秒，看着像算错了 */
     fetchMs: number
     decodeMs: number
@@ -61,7 +63,7 @@ export interface RenderSample {
  */
 export interface PageSnapshot {
     index: number
-    /** ImgLoadStatus 的数值，1=Loading 2=Error 3=Loaded */
+    /** ImgLoadStatus 的数值，1=Loading 2=Error 3=Loaded 4=Degraded（缩略图占位、后台重试中） */
     status: number
     /** ImgSrcMode 的数值 */
     mode: number
@@ -176,6 +178,18 @@ export function resetStats(): void {
     stats.openedAt = Date.now()
 }
 
+/**
+ * 只清空逐页快照（stats.pages），保留网络/渲染环形采样。
+ *
+ * pages 按页号索引，而 stats 是模块级单例，SPA 切换作品时不会重建。
+ * 不清的话，上一本访问过、新作品没访问到的页会残留：summarizeAlbum(新 total)
+ * 会把旧作品的 loaded/failed 算进新作品，known 偏大、untouched 被压低甚至归零。
+ * 切作品时由 app.ts 的 init() 调用。
+ */
+export function resetPageSnapshots(): void {
+    stats.pages = {}
+}
+
 export function openStats(): void {
     if (!stats.visible) {
         stats.openedAt = Date.now()
@@ -232,9 +246,25 @@ export function startProbe(): () => void {
      */
     let nodeCount = document.getElementsByTagName('*').length
     stats.nodes = nodeCount
+    // 初始计数只数元素节点（getElementsByTagName('*')），增量也要保持同一口径：
+    // 一个被整体插入/移除的子树在 MutationRecord 里只占一个 added/removedNode，
+    // 直接数节点个数会把整棵子树漏掉（例如 Vue 一次 patch 插入几十个容器，
+    // 节点数只 +1），stats.nodes 会持续少计。这里按节点自身 + 后代元素计数。
+    const countElementSubtree = (node: Node): number => {
+        if (node.nodeType !== Node.ELEMENT_NODE) {
+            return 0
+        }
+        const element = node as Element
+        return 1 + element.querySelectorAll('*').length
+    }
     const observer = new MutationObserver((records) => {
         for (const record of records) {
-            nodeCount += record.addedNodes.length - record.removedNodes.length
+            for (const node of record.addedNodes) {
+                nodeCount += countElementSubtree(node)
+            }
+            for (const node of record.removedNodes) {
+                nodeCount -= countElementSubtree(node)
+            }
         }
         if (nodeCount < 0) {
             nodeCount = 0
@@ -270,6 +300,8 @@ export interface AlbumTotals {
     /** 已经有状态记录的页（被浏览过 / 预取过） */
     known: number
     loaded: number
+    /** 当前只显示缩略图占位、后台仍在重试真实图的页 */
+    degraded: number
     /** 此刻真的有一条会话在跑的页 */
     loading: number
     failed: number
@@ -297,6 +329,7 @@ export function summarizeAlbum(pageCount: number): AlbumTotals {
         total: pageCount || 0,
         known: 0,
         loaded: 0,
+        degraded: 0,
         loading: 0,
         failed: 0,
         untouched: 0,
@@ -322,6 +355,9 @@ export function summarizeAlbum(pageCount: number): AlbumTotals {
                 loadMsSum += page.loadMs
                 loadMsCount++
             }
+        } else if (page.status === 4) {
+            // 缩略图占位不是“已加载完成”，单独统计，避免把占位图算进成功进度
+            totals.degraded++
         } else if (page.status === 2 && !page.running) {
             totals.failed++
         }

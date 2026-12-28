@@ -1,6 +1,6 @@
 <template>
     <nav class="top-bar">
-        <div class="float-content" ref="floatContentRef">
+        <div class="float-content">
             <div class="more-button-wrapper">
                 <CircleIconButton class="button tips tips-left tips-down" icon-type="more"
                     :title-content="i18n.more" @click="toggleMoreMenu" size="normal"/>
@@ -17,10 +17,9 @@
             <CircleIconButton class="button tips tips-left tips-down" icon-type="close"
                 :title-content="i18n.closeEHunter" @click="closeEHunter" size="normal"/>
         </div>
-        <div :class="['inner-content', { hide: !store.showTopBar }]" ref="innerContentRef">
+        <div :class="['inner-content', { hide: !store.showTopBar }]">
             <div class="item" v-for="(field, index) in topBarFields" :key="field.id" 
-                :class="{ 'less-margin': field.id === 'lang' }"
-                :style="getItemStyle(index)">
+                :class="{ 'less-margin': field.id === 'lang' }">
                 <span
                     class="label tips tips-down tips-right"
                     :title-content="field.tipI18nKey ? i18n[field.tipI18nKey] : ''">
@@ -32,6 +31,7 @@
                     :cur-val="getFieldValue(field.id)"
                     :format-cur-val-by-list="true"
                     :use-abbr-name="!!field.useAbbrName"
+                    :aria-label="i18n[field.labelI18nKey]"
                     @change="(val) => handleFieldChange(field.id, val)" />
                 <NumDropOption
                     v-else-if="field.control === 'num'"
@@ -41,10 +41,12 @@
                     :min="field.min || 0"
                     :max="field.max || 999"
                     :is-float="!!field.isFloat"
+                    :aria-label="i18n[field.labelI18nKey]"
                     @change="(val) => handleFieldChange(field.id, val)" />
                 <SimpleSwitch
                     v-else-if="field.control === 'switch'"
                     :active="!!getFieldValue(field.id)"
+                    :aria-label="i18n[field.labelI18nKey]"
                     @change="(val) => handleFieldChange(field.id, val)" />
             </div>
         </div>
@@ -64,34 +66,12 @@ import { i18n } from '../store/i18n'
 import { store, storeAction, computedVisibleQuickSettingIds, settingFieldMap } from '../store/app'
 import MoreSettingsDialog from './MoreSettingsDialog.vue'
 import DownloadConfirmDialog from './dialog/DownloadConfirmDialog.vue'
-import { computed, ref, onMounted, onUnmounted, nextTick, watch, type CSSProperties } from 'vue'
+import { computed, ref } from 'vue'
 import { getFieldValue, setFieldValue, getDropList, getNumList, getNumSuffix } from '../store/settingFieldRuntime'
 
 const emit = defineEmits(['closeEHunter'])
 
 const showMoreMenu = ref(false)
-const innerContentRef = ref<HTMLElement | null>(null)
-const floatContentRef = ref<HTMLElement | null>(null)
-const itemVisibility = ref<boolean[]>([])
-const isMeasuring = ref(false)
-
-// 防抖定时器
-let checkOverlapTimer: number | null = null
-
-// 获取元素的样式
-function getItemStyle(_index: number): CSSProperties {
-    /*
-     * 不再按「放不放得下」隐藏选项。
-     *
-     * 原来 checkOverlap 会算出哪些项和右侧浮动按钮重叠，然后把它们设成
-     * display: none。窄屏（手机竖屏、竖放的副屏）下大部分选项因此直接消失，
-     * 用户既看不到、也无法通过横向滚动找回来——因为元素根本不在页面里。
-     *
-     * 现在改为容器换行（flex-wrap），所有选项都渲染；顶栏高度自适应，
-     * 放不下的排到第二行。会多占一点画面，但设置项真正可及。
-     */
-    return {}
-}
 
 const topBarFields = computed(() => {
     return computedVisibleQuickSettingIds.value
@@ -140,125 +120,6 @@ function openLocalFolder() {
     win.__EHUNTER_UI__?.openLocalFolder?.()
 }
 
-function checkOverlap() {
-    if (!innerContentRef.value || !floatContentRef.value) {
-        return
-    }
-
-    // 如果 TopBar 被隐藏，不进行检查（避免闪烁）
-    if (!store.showTopBar) {
-        return
-    }
-
-    // 进入测量模式：显示所有元素但使用 visibility: hidden
-    isMeasuring.value = true
-    itemVisibility.value = new Array(topBarFields.value.length).fill(true)
-
-    // 使用 nextTick 确保 DOM 更新后再测量
-    nextTick(() => {
-        const items = innerContentRef.value?.querySelectorAll('.item')
-        if (!items || items.length === 0) {
-            isMeasuring.value = false
-            return
-        }
-
-        const floatRect = floatContentRef.value?.getBoundingClientRect()
-        if (!floatRect) {
-            isMeasuring.value = false
-            return
-        }
-
-        const floatLeft = floatRect.left
-
-        // 检查每个元素是否与 float-content 重叠
-        const visibility: boolean[] = []
-        for (let i = 0; i < items.length; i++) {
-            const itemRect = items[i].getBoundingClientRect()
-            const itemRight = itemRect.right
-            
-            // 如果元素右边界超过了 float-content 的左边界（留 10px 间距），则隐藏
-            visibility[i] = itemRight + 10 <= floatLeft
-        }
-
-        // 退出测量模式，应用真实的可见性
-        isMeasuring.value = false
-        itemVisibility.value = visibility
-    })
-}
-
-let resizeObserver: ResizeObserver | null = null
-
-// 防抖版本的 checkOverlap
-function debouncedCheckOverlap(immediate = false) {
-    if (checkOverlapTimer) {
-        clearTimeout(checkOverlapTimer)
-    }
-    
-    if (immediate) {
-        checkOverlap()
-    } else {
-        checkOverlapTimer = window.setTimeout(() => {
-            checkOverlap()
-            checkOverlapTimer = null
-        }, 100)
-    }
-}
-
-// 保存事件处理器引用，用于正确移除监听器
-const handleResize = () => debouncedCheckOverlap()
-
-onMounted(() => {
-    nextTick(() => {
-        checkOverlap()
-    })
-
-    // 监听窗口大小变化
-    window.addEventListener('resize', handleResize)
-
-    // 使用 ResizeObserver 监听内容变化
-    if (innerContentRef.value) {
-        resizeObserver = new ResizeObserver(() => {
-            debouncedCheckOverlap()
-        })
-        resizeObserver.observe(innerContentRef.value)
-    }
-})
-
-onUnmounted(() => {
-    window.removeEventListener('resize', handleResize)
-    if (resizeObserver) {
-        resizeObserver.disconnect()
-    }
-    if (checkOverlapTimer) {
-        clearTimeout(checkOverlapTimer)
-    }
-})
-
-// 监听 topBarFields 变化，重新检查重叠
-watch(topBarFields, () => {
-    nextTick(() => {
-        checkOverlap()
-    })
-}, { deep: true })
-
-// 监听 showTopBar 变化，当显示时重新检查
-watch(() => store.showTopBar, (newVal) => {
-    if (newVal) {
-        // 使用 setTimeout 确保动画完成后再检查
-        setTimeout(() => {
-            checkOverlap()
-        }, 350) // 动画时间是 0.3s，加上一点缓冲
-    }
-})
-
-// 监听 readingMode 变化，重新检查重叠（切换阅读模式时触发）
-watch(() => store.readingMode, () => {
-    // 使用 setTimeout 确保 DOM 完全更新后再检查
-    setTimeout(() => {
-        checkOverlap()
-    }, 500)
-})
-
 </script>
 
 <style lang="scss" scoped>
@@ -274,6 +135,9 @@ div {
     padding: 0;
     margin: 0;
     background: transparent;
+    /* 显式声明 flex 方向，与全局 div/nav 默认 flex 行布局保持一致 */
+    display: flex;
+    flex-direction: row;
     /*
      * 必须是 absolute。
      * 这里原本是 relative，顶栏因此在正常流里占掉一条高度，
@@ -290,9 +154,13 @@ div {
         position: absolute;
         top: 0;
         right: 0;
+        display: flex;
+        flex-direction: row;
         align-items: center;
         z-index: 20000;
         height: v-bind('store.topBarHeight+"px"');
+        padding-left: 10px;
+        background: $accent_color;
 
         >.more-button-wrapper {
             position: relative;
@@ -302,7 +170,7 @@ div {
         }
 
         >.button, >.more-button-wrapper {
-            margin-right: 13px;
+            margin-right: 2px;
         }
     }
 
@@ -311,7 +179,7 @@ div {
         flex-grow: 1;
         background: $accent_color;
         font-size: 14px;
-        transition: all 0.3s ease;
+        transition: transform 0.3s ease;
         /*
          * 高度自适应 + 换行。
          *
@@ -322,8 +190,10 @@ div {
          */
         height: auto;
         min-height: v-bind('store.topBarHeight + "px"');
+        display: flex;
+        flex-direction: row;
         flex-wrap: wrap;
-        padding-right: 132px;
+        padding-right: 150px;
         row-gap: 2px;
         overflow: visible;
 
@@ -383,6 +253,41 @@ div {
             transform: translateY(-100%);
         }
 
+    }
+}
+
+@media only screen and (max-width: 767px), only screen and (max-height: 520px) {
+    .top-bar {
+        > .float-content {
+            height: 48px;
+        }
+
+        > .inner-content {
+            flex-wrap: nowrap;
+            overflow-x: auto;
+            overflow-y: hidden;
+            height: 48px;
+            min-height: 48px;
+            max-height: 48px;
+            padding: 0 150px 0 4px;
+            row-gap: 0;
+            scrollbar-width: none;
+            -webkit-overflow-scrolling: touch;
+
+            &::-webkit-scrollbar {
+                display: none;
+            }
+
+            > .item {
+                height: 48px;
+                margin-left: 6px;
+                align-items: center;
+
+                > .label {
+                    display: none;
+                }
+            }
+        }
     }
 }
 </style>

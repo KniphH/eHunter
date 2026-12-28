@@ -2,10 +2,10 @@
     <teleport :to="teleportTarget">
         <transition name="slow-opacity-fade" appear>
             <div v-if="active" class="ehunter-superres-modal" @click.self="close">
-                <div class="ehunter-superres-panel" @click.stop>
+                <div ref="panelRef" class="ehunter-superres-panel" role="dialog" aria-modal="true" :aria-labelledby="titleId" @click.stop>
                     <header class="ehunter-superres-header">
-                        <h3>{{ i18n.superResolutionShaders }}</h3>
-                        <button class="ehunter-superres-close" type="button" :aria-label="i18n.cancel" @click="close">×</button>
+                        <h3 :id="titleId">{{ i18n.superResolutionShaders }}</h3>
+                        <button class="ehunter-superres-close" type="button" :aria-label="i18n.close" @click="close">×</button>
                     </header>
                     <div class="ehunter-superres-body">
                         <p class="ehunter-superres-intro">{{ i18n.superResolutionShadersTip }}</p>
@@ -14,10 +14,17 @@
                             <button class="ehunter-superres-btn" type="button" @click="pickFiles">
                                 {{ i18n.superResolutionConfigure }}
                             </button>
-                            <button v-if="files.length" class="ehunter-superres-btn ehunter-superres-btn-danger" type="button" @click="clearFiles">
+                            <button v-if="files.length" class="ehunter-superres-btn ehunter-superres-btn-danger" type="button" :disabled="clearConfirming" @click="askClearFiles">
                                 {{ i18n.superResolutionClear }}
                             </button>
                             <span class="ehunter-superres-cache">{{ i18n.superResolutionCacheInfo }} {{ cacheSize }}</span>
+                        </div>
+                        <div v-if="clearConfirming" class="ehunter-superres-confirm" role="alert">
+                            <span>{{ i18n.superResolutionClearConfirm }}</span>
+                            <span class="ehunter-superres-confirm-actions">
+                                <button type="button" class="ehunter-superres-btn ehunter-superres-btn-danger" @click="clearFiles">{{ i18n.superResolutionClear }}</button>
+                                <button type="button" class="ehunter-superres-btn" @click="clearConfirming = false">{{ i18n.superResolutionClearCancel }}</button>
+                            </span>
                         </div>
 
                         <input
@@ -38,6 +45,7 @@
                                     type="checkbox"
                                     :checked="item.enabled"
                                     :title="i18n.superResolutionEnable"
+                                    :aria-label="`${i18n.superResolutionEnable} ${item.name}`"
                                     @change="toggleEnabled(index)" />
                                 <span class="ehunter-superres-step">{{ index + 1 }}</span>
                                 <span class="ehunter-superres-name">{{ item.name }}</span>
@@ -52,11 +60,13 @@
                                     <button
                                         type="button"
                                         :title="i18n.superResolutionMoveUp"
+                                        :aria-label="`${i18n.superResolutionMoveUp} ${item.name}`"
                                         :disabled="index === 0"
                                         @click="move(index, -1)">▲</button>
                                     <button
                                         type="button"
                                         :title="i18n.superResolutionMoveDown"
+                                        :aria-label="`${i18n.superResolutionMoveDown} ${item.name}`"
                                         :disabled="index === files.length - 1"
                                         @click="move(index, 1)">▼</button>
                                 </span>
@@ -64,7 +74,7 @@
                         </ul>
                         <p v-else class="ehunter-superres-empty">{{ i18n.superResolutionEmpty }}</p>
 
-                        <p v-if="errorText" class="ehunter-superres-error">{{ errorText }}</p>
+                        <p v-if="errorText" class="ehunter-superres-error" role="alert">{{ errorText }}</p>
                         <template v-else-if="files.length">
                             <p class="ehunter-superres-ok">
                                 {{ i18n.superResolutionLoaded }} · {{ totalPasses }} {{ i18n.superResolutionPassCount }}
@@ -87,21 +97,26 @@ import { getMountPoint } from '../../store/shadow'
 /** teleport 目标必须是元素：选择器穿透不了 shadow 边界 */
 const teleportTarget = computed(() => getMountPoint() || document.body)
 
-import { computed, ref } from 'vue'
+import { computed, ref, useId } from 'vue'
 import { i18n } from '../../store/i18n'
 import { storeAction } from '../../store/app'
+import { useModal } from '../composables/useModal'
 import {
     parseShaderFileTexts,
     superResolutionService,
     type SuperResShaderFile,
 } from '../../service/SuperResolutionService'
 
-defineProps<{ active: boolean }>()
+const props = defineProps<{ active: boolean }>()
 const emit = defineEmits(['close', 'changed'])
+
+const panelRef = ref<HTMLElement | null>(null)
+const titleId = useId()
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const files = ref<SuperResShaderFile[]>(superResolutionService.getShaderFiles())
 const errorText = ref('')
+const clearConfirming = ref(false)
 const cacheSize = ref(superResolutionService.getCacheSize())
 
 const fileSummary = computed(() => files.value.map((file) => {
@@ -195,21 +210,29 @@ function validate(candidate: SuperResShaderFile[]): string {
     try {
         passes = parseShaderFileTexts(candidate.map(file => file.text))
     } catch (e) {
-        return `解析失败：${(e as Error).message}`
+        // 错误原因是解析器抛出的任意文本，用函数替换避免 $ 模式被当成替换占位符
+        return i18n.value.superResolutionShaderParseFailed
+            .replace('{{reason}}', () => (e as Error).message)
     }
     if (passes.length === 0) {
-        return '没有解析到任何 pass，请确认选的是 Anime4K v4 的 .glsl 文件'
+        return i18n.value.superResolutionShaderNoPass
     }
     const unsupported = passes.filter(pass => pass.components !== 4)
     if (unsupported.length > 0) {
         const comps = Array.from(new Set(unsupported.map(pass => pass.components))).join('/')
-        return `包含 ${unsupported.length} 个 COMPONENTS=${comps} 的 pass（亮度分离类滤镜），暂不支持。`
-            + `请改用 Restore_CNN_* / Upscale_CNN_x2_* / Restore_GAN_* 这类 4 通道滤镜`
+        return i18n.value.superResolutionShaderUnsupported
+            .replace('{{count}}', () => String(unsupported.length))
+            .replace('{{components}}', () => comps)
     }
     return ''
 }
 
+function askClearFiles(): void {
+    clearConfirming.value = true
+}
+
 function clearFiles(): void {
+    clearConfirming.value = false
     storeAction.applySuperResShaders([])
     files.value = []
     errorText.value = ''
@@ -218,9 +241,18 @@ function clearFiles(): void {
 }
 
 function close(): void {
-    cacheSize.value = superResolutionService.getCacheSize()
-    emit('close')
+    clearConfirming.value = false
+    if (props.active) {
+        emit('close')
+    }
 }
+
+useModal({
+    isOpen: () => props.active,
+    root: () => panelRef.value,
+    onEscape: close,
+    initialFocus: () => panelRef.value?.querySelector<HTMLElement>('.ehunter-superres-close') || null,
+})
 </script>
 
 <style scoped>
@@ -271,10 +303,10 @@ function close(): void {
 
 .ehunter-superres-close {
     position: absolute;
-    right: 14px;
-    top: 12px;
-    width: 36px;
-    height: 36px;
+    right: 12px;
+    top: 10px;
+    width: 40px;
+    height: 40px;
     border-radius: 50%;
     border: none;
     cursor: pointer;
@@ -286,7 +318,13 @@ function close(): void {
     display: flex;
     align-items: center;
     justify-content: center;
-    transition: all 0.24s cubic-bezier(0.4, 0, 0.2, 1);
+    transition: background-color 0.24s ease, color 0.24s ease, transform 0.24s ease;
+
+    &::before {
+        content: '';
+        position: absolute;
+        inset: -2px;
+    }
 }
 
 .ehunter-superres-close:hover {
@@ -298,6 +336,8 @@ function close(): void {
 .ehunter-superres-body {
     padding: 16px 20px 20px;
     overflow: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -307,11 +347,12 @@ function close(): void {
     margin: 0;
     font-size: 12.5px;
     line-height: 1.65;
-    color: rgba(30, 48, 79, 0.68);
+    color: #44546a;
 }
 
 .ehunter-superres-actions {
     display: flex;
+    flex-direction: row;
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
@@ -322,31 +363,58 @@ function close(): void {
     background: #ffffff;
     color: #2d5a9e;
     font-size: 13px;
+    min-height: 36px;
     padding: 8px 14px;
     border-radius: 9px;
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition: background-color 0.2s ease, border-color 0.2s ease;
 }
 
-.ehunter-superres-btn:hover {
+.ehunter-superres-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.ehunter-superres-btn:hover:not(:disabled) {
     background: #ebf3ff;
     border-color: rgba(78, 102, 146, 0.45);
 }
 
 .ehunter-superres-btn-danger {
-    color: #c0392b;
-    border-color: rgba(192, 57, 43, 0.28);
+    color: #b3261e;
+    border-color: rgba(179, 38, 30, 0.3);
 }
 
-.ehunter-superres-btn-danger:hover {
-    background: #ffecec;
-    border-color: rgba(192, 57, 43, 0.45);
+.ehunter-superres-btn-danger:hover:not(:disabled) {
+    background: #fdecea;
+    border-color: rgba(179, 38, 30, 0.45);
 }
 
 .ehunter-superres-cache {
     margin-left: auto;
     font-size: 12px;
-    color: rgba(30, 48, 79, 0.5);
+    color: #5d6b80;
+}
+
+.ehunter-superres-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid rgba(179, 38, 30, 0.28);
+    border-radius: 10px;
+    background: #fdf3f2;
+    color: #7a2019;
+    font-size: 13px;
+    line-height: 1.5;
+
+    > .ehunter-superres-confirm-actions {
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+    }
 }
 
 .ehunter-superres-input {
@@ -434,24 +502,31 @@ function close(): void {
 .ehunter-superres-move {
     flex: none;
     display: inline-flex;
-    flex-direction: column;
-    gap: 2px;
+    flex-direction: row;
+    gap: 4px;
 }
 
 .ehunter-superres-move button {
-    width: 18px;
-    height: 13px;
+    position: relative;
+    width: 30px;
+    height: 30px;
     padding: 0;
     border: 1px solid rgba(78, 102, 146, 0.26);
-    border-radius: 4px;
+    border-radius: 6px;
     background: #ffffff;
     color: #4a6fa5;
-    font-size: 8px;
+    font-size: 10px;
     line-height: 1;
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
+
+    &::before {
+        content: '';
+        position: absolute;
+        inset: -7px;
+    }
 }
 
 .ehunter-superres-move button:hover:not(:disabled) {
@@ -467,15 +542,16 @@ function close(): void {
 .ehunter-superres-chain {
     margin: 0;
     display: flex;
+    flex-direction: row;
     gap: 6px;
     font-size: 11.5px;
     line-height: 1.6;
-    color: rgba(30, 48, 79, 0.62);
+    color: #44546a;
 }
 
 .ehunter-superres-chain-label {
     flex: none;
-    color: rgba(30, 48, 79, 0.45);
+    color: #5d6b80;
 }
 
 .ehunter-superres-chain-body {
@@ -491,25 +567,87 @@ function close(): void {
 
 .ehunter-superres-meta {
     font-size: 11.5px;
-    color: rgba(30, 48, 79, 0.5);
+    color: #5d6b80;
 }
 
 .ehunter-superres-empty {
     margin: 0;
     font-size: 12.5px;
-    color: rgba(30, 48, 79, 0.55);
+    color: #5d6b80;
 }
 
 .ehunter-superres-error {
     margin: 0;
     font-size: 12.5px;
     line-height: 1.6;
-    color: #c0392b;
+    color: #b3261e;
 }
 
 .ehunter-superres-ok {
     margin: 0;
     font-size: 12.5px;
-    color: #1f9d55;
+    color: #18794e;
+}
+
+@media only screen and (max-width: 600px) {
+    .ehunter-superres-modal {
+        padding: 0;
+        height: 100dvh;
+        overscroll-behavior: contain;
+    }
+
+    .ehunter-superres-panel {
+        width: 100%;
+        height: 100%;
+        max-height: 100dvh;
+        border-radius: 0;
+        padding-top: var(--eh-safe-top, 0px);
+    }
+
+    .ehunter-superres-header {
+        padding: 12px 60px 12px 16px;
+    }
+
+    .ehunter-superres-header h3 {
+        font-size: 17px;
+    }
+
+    .ehunter-superres-close {
+        right: 10px;
+        top: 8px;
+        width: 44px;
+        height: 44px;
+    }
+
+    .ehunter-superres-body {
+        padding: 14px 16px calc(20px + var(--eh-safe-bottom, 0px));
+    }
+
+    .ehunter-superres-btn {
+        min-height: 44px;
+        padding: 8px 14px;
+    }
+
+    .ehunter-superres-cache {
+        margin-left: 0;
+        flex-basis: 100%;
+    }
+
+    .ehunter-superres-list li {
+        flex-wrap: wrap;
+        row-gap: 6px;
+        padding: 8px 10px;
+    }
+
+    .ehunter-superres-name {
+        flex: 1 1 calc(100% - 120px);
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    .ehunter-superres-move button {
+        width: 36px;
+        height: 36px;
+    }
 }
 </style>

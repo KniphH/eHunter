@@ -75,6 +75,11 @@ export const download: Record<string, { cn: string, en: string, jp: string }> = 
         en: 'Download aborted',
         jp: 'ダウンロードを停止しました'
     },
+    downloadNoService: {
+        cn: '当前页面没有可用的下载服务，请刷新后重试。',
+        en: 'No download service is available on this page. Refresh and try again.',
+        jp: 'このページでダウンロードサービスを利用できません。再読み込みしてもう一度お試しください。'
+    },
     terminate: {
         cn: '终止',
         en: 'Terminate',

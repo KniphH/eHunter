@@ -6,6 +6,35 @@
 
 $default-font-size: 16px !default;
 
+// eHunter responsive contract
+// Mobile: <= 767px; tablet: 768px - 1099px; desktop: >= 1100px.
+// Short viewports (landscape phones) are treated separately from width.
+$eh-bp-mobile-max: 767px;
+$eh-bp-tablet-min: 768px;
+$eh-bp-tablet-max: 1099px;
+$eh-bp-desktop-min: 1100px;
+$eh-bp-short-max-height: 520px;
+
+@mixin mobile-only {
+	@media only all and (max-width: $eh-bp-mobile-max) { @content; }
+}
+
+@mixin tablet-only {
+	@media only all and (min-width: $eh-bp-tablet-min) and (max-width: $eh-bp-tablet-max) { @content; }
+}
+
+@mixin desktop-only {
+	@media only all and (min-width: $eh-bp-desktop-min) { @content; }
+}
+
+@mixin short-viewport {
+	@media only all and (max-height: $eh-bp-short-max-height) { @content; }
+}
+
+@mixin reduced-motion {
+	@media only all and (prefers-reduced-motion: reduce) { @content; }
+}
+
 // Breakpoints
 
 // Set your desired breakpoints here. Ideally, breakpoints should be set to 

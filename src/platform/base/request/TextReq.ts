@@ -50,15 +50,19 @@ export class TextReq {
 
     request(): Promise<string> {
         return new Promise((resolve, reject) => {
-            this._request(res => {
-                res.text().then(text => resolve(text));
-            }, err => {
+            const onFailure = (err: unknown): void => {
                 if (this.rejectError) {
                     reject(err);
                 } else {
                     console.error(err);
                 }
-            });
+            };
+            this._request(res => {
+                // 必须挂 rejection 处理：响应头到达后超时定时器已清掉，若 body 流读取
+                // 失败（连接中断/body 错误），只写成功回调会让外层 Promise 永远 pending，
+                // ReqQueue/ImgUrlListParser/初始化一起卡死，且产生 unhandled rejection。
+                return res.text().then(text => resolve(text), onFailure);
+            }, onFailure);
         });
     }
 
@@ -72,9 +76,21 @@ export class TextReq {
         if (this.noCache) {
             url = `${url}?_t=${new Date().getTime()}`;
         }
-        let timeout = new Promise((resolve, reject) => {
+        // 超时定时器必须在本次尝试落定后清掉：旧实现里成功返回后它仍会挂到
+        // timeoutTime 秒，闭包持有整条请求链，并发请求多时就是一批延迟释放的定时器。
+        let timeoutId: number | null = null;
+        const clearTimeoutTimer = (): void => {
+            if (timeoutId !== null) {
+                window.clearTimeout(timeoutId);
+                timeoutId = null;
+            }
+        };
+        let timeout = new Promise((_resolve, reject) => {
             // 超时保持固定：原来会乘以重试次数（15/30/45 秒），一次失败能拖一分半
-            setTimeout(reject, this.timeoutTime * 1000, 'request timed out');
+            timeoutId = window.setTimeout(() => {
+                timeoutId = null;
+                reject('request timed out');
+            }, this.timeoutTime * 1000);
         });
         let req = PlatformService.fetch(url, this.fetchSetting ? this.fetchSetting : {
             method: this.method,
@@ -83,6 +99,7 @@ export class TextReq {
         Promise
             .race([timeout, req])
             .then(async res => {
+                clearTimeoutTimer();
                 if (res.status === 200) {
                     successCallback(res);
                     return;
@@ -98,6 +115,7 @@ export class TextReq {
                 throw new Error(`${url}: ${res.status}`);
             })
             .catch(err => {
+                clearTimeoutTimer();
                 this.printErrorLog(err);
                 if (this.curRetryTimes < this.retryTimes) {
                     setTimeout(() => {

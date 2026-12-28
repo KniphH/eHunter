@@ -79,10 +79,13 @@ export class IntroHtmlParser {
                 return []
             }
             return Array.prototype.slice.call(container.children).map(item => {
-                const { width: thumbWidth, height: thumbHeight } = readThumbSize(item.innerHTML)
+                // innerHTML 序列化不便宜（1000 个节点时占新布局解析的近一半），
+                // 宽高和背景图都从同一份序列化结果里取，只序列化一次。
+                const innerHtml = item.innerHTML
+                const { width: thumbWidth, height: thumbHeight } = readThumbSize(innerHtml)
                 let pageUrl = readPageUrl(item.getAttribute('href'))
 
-                const thumbStyleMatch = item.innerHTML.match(THUMB_STYLE_REGEX)
+                const thumbStyleMatch = innerHtml.match(THUMB_STYLE_REGEX)
                 const thumbStyle = thumbStyleMatch
                     ? `background:transparent url(${thumbStyleMatch[1]}) ${thumbStyleMatch[2].trim()} no-repeat`
                     : ''

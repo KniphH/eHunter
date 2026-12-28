@@ -117,6 +117,30 @@ function blobToImage(blob: Blob): Promise<HTMLImageElement | null> {
 }
 
 /**
+ * MD5 每轮的循环移位量，与输入无关，模块级只构建一次。
+ */
+const MD5_SHIFTS = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]
+
+/**
+ * MD5 常量表 K[i] = floor(|sin(i+1)| * 2^32)。
+ *
+ * 旧实现每次 md5Hex 都重新跑 64 次 Math.sin 并建数组；分块数按页计算、
+ * 翻页/重试会反复调用，这里模块级只算一次。
+ */
+const MD5_K = ((): Uint32Array => {
+    const k = new Uint32Array(64)
+    for (let i = 0; i < 64; i++) {
+        k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296)
+    }
+    return k
+})()
+
+/**
  * 标准 MD5，输出小写 hex。
  *
  * 只为算分块数用一次，不追求性能。常量表按标准用 sin 生成，省掉 64 个硬编码数字。
@@ -132,16 +156,8 @@ export function md5Hex(input: string): string {
     view.setUint32(paddedLength - 8, bitLength >>> 0, true)
     view.setUint32(paddedLength - 4, Math.floor(bitLength / 4294967296), true)
 
-    const s = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ]
-    const k = new Uint32Array(64)
-    for (let i = 0; i < 64; i++) {
-        k[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296)
-    }
+    const s = MD5_SHIFTS
+    const k = MD5_K
 
     let a0 = 0x67452301
     let b0 = 0xefcdab89

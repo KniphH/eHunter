@@ -247,12 +247,19 @@ export class EHAlbumServiceImpl implements AlbumService {
             if (!originalUrl) {
               return new Error('ERROR_NO_ORIGIN')
             }
-            imgPageInfo.src = originalUrl
+            // 原图是按模式临时解析的地址，不能写进 imgPageInfo.src 这个「默认源缓存槽」：
+            // 否则之后同一页再以 Default 取址会命中这里的原图地址、不再请求图片页，
+            // 与上面「缓存只服务默认加载」的约定相悖（loader 在原图加载失败后会回退 Default）。
+            // 返回副本，调用方（loader/下载）仍拿到原图地址，缓存槽保持默认源地址不变。
+            return {
+              ...imgPageInfo,
+              src: originalUrl,
+              preciseHeightOfWidth: parser.getPreciseHeightOfWidth()
+            }
           } catch (e) {
             return new Error('ERROR_NO_ORIGIN')
           }
-          break
-        
+
         case ImgSrcMode.ChangeSource:
           try {
             const sourceId = parser.getSourceId()
@@ -262,13 +269,16 @@ export class EHAlbumServiceImpl implements AlbumService {
             const sourceReq = new TextReq(`${imgPageInfo.pageUrl}?nl=${sourceId}`)
             const sourceHtml = await sourceReq.request()
             const sourceParser = new ImgHtmlParser(sourceHtml)
-            imgPageInfo.src = sourceParser.getImgUrl()
-            imgPageInfo.preciseHeightOfWidth = sourceParser.getPreciseHeightOfWidth()
-            return imgPageInfo
+            // 同上：换源地址只随本次结果返回，不覆写默认源缓存槽。
+            return {
+              ...imgPageInfo,
+              src: sourceParser.getImgUrl(),
+              preciseHeightOfWidth: sourceParser.getPreciseHeightOfWidth()
+            }
           } catch (e) {
             return new Error('ERROR_CHANGE_SOURCE')
           }
-        
+
         default:
           imgPageInfo.src = parser.getImgUrl()
       }

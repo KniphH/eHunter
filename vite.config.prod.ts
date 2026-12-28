@@ -7,6 +7,7 @@ import type { Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import cssInjectedByJsPlugin from 'vite-plugin-css-injected-by-js'
 import svgLoader from 'vite-svg-loader'
+import { minify as minifyWithTerser } from 'terser'
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8')) as {
   version: string
@@ -75,11 +76,174 @@ const userscriptBanner = `// ==UserScript==
 // @license      MIT
 // ==/UserScript==`
 
+// Single-byte CSS token markers: C0 controls that cannot appear in minified CSS
+// (and are not JS line terminators). The two-byte markers use DEL + a safe char.
+const CSS_SINGLE_MARKERS: string[] = []
+for (let code = 1; code <= 31; code++) {
+  if (code !== 10 && code !== 13) CSS_SINGLE_MARKERS.push(String.fromCharCode(code))
+}
+const CSS_EXTRA_MARKERS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+,-./:;<=>?@[]^_`{|}~'
+const CSS_MAX_TOKENS = CSS_SINGLE_MARKERS.length + CSS_EXTRA_MARKERS.length
+
+function decodeJsStringLiteral(literal: string): string {
+  let out = ''
+  for (let i = 1; i < literal.length - 1; i++) {
+    let ch = literal[i]
+    if (ch !== '\\') {
+      out += ch
+      continue
+    }
+    ch = literal[++i]
+    if (ch === 'n') out += '\n'
+    else if (ch === 'r') out += '\r'
+    else if (ch === 't') out += '\t'
+    else if (ch === 'b') out += '\b'
+    else if (ch === 'f') out += '\f'
+    else if (ch === 'v') out += '\v'
+    else if (ch === '0') out += '\0'
+    else if (ch === 'x') {
+      out += String.fromCharCode(parseInt(literal.slice(i + 1, i + 3), 16))
+      i += 2
+    } else if (ch === 'u') {
+      if (literal[i + 1] === '{') {
+        const end = literal.indexOf('}', i + 2)
+        out += String.fromCodePoint(parseInt(literal.slice(i + 2, end), 16))
+        i = end
+      } else {
+        out += String.fromCharCode(parseInt(literal.slice(i + 1, i + 5), 16))
+        i += 4
+      }
+    } else if (ch === '\n') {
+      // Line continuation.
+    } else if (ch === '\r') {
+      if (literal[i + 1] === '\n') i++
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+function encodeJsStringLiteral(value: string): string {
+  let out = "'"
+  for (const ch of value) {
+    const code = ch.charCodeAt(0)
+    if (ch === '\\') out += '\\\\'
+    else if (ch === "'") out += "\\'"
+    else if (ch === '\n') out += '\\n'
+    else if (ch === '\r') out += '\\r'
+    else if (code === 0x2028 || code === 0x2029) out += '\\u' + code.toString(16)
+    else out += ch
+  }
+  return out + "'"
+}
+
+function buildCssDecoder(tokenCount: number): string {
+  if (tokenCount <= CSS_SINGLE_MARKERS.length) {
+    return '((t,d,o="",i=0)=>{for(;i<t.length;i++){const c=t.charCodeAt(i);o+=c<32?d[c<10?c-1:c<13?c-2:c-3]:t[i]}return o})'
+  }
+  const alphabet = JSON.stringify(CSS_EXTRA_MARKERS)
+  return `((t,d,q=${alphabet},o="",i=0)=>{for(;i<t.length;i++){const c=t.charCodeAt(i);o+=c<32?d[c<10?c-1:c<13?c-2:c-3]:c===127?d[29+q.indexOf(t[++i])]:t[i]}return o})`
+}
+
+function decodeCompressedCss(encoded: string, dict: string[]): string {
+  let out = ''
+  for (let i = 0; i < encoded.length; i++) {
+    const code = encoded.charCodeAt(i)
+    if (code < 32) {
+      out += dict[code < 10 ? code - 1 : code < 13 ? code - 2 : code - 3]
+    } else if (code === 127) {
+      out += dict[29 + CSS_EXTRA_MARKERS.indexOf(encoded[++i])]
+    } else {
+      out += encoded[i]
+    }
+  }
+  return out
+}
+
+// The injector puts the whole CSS bundle into one JS string literal. Replacing
+// frequently repeated selectors/declarations with raw control bytes shrinks that
+// literal substantially; the decoder below restores the exact original CSS at runtime.
+function compressEmbeddedCss(code: string): string {
+  const markerIndex = code.indexOf('__EHUNTER_CSS__')
+  if (markerIndex < 0) {
+    throw new Error('CSS injection marker not found in production bundle')
+  }
+  const match = /(['"])@charset/.exec(code.slice(markerIndex))
+  if (!match) {
+    throw new Error('CSS injection literal not found in production bundle')
+  }
+  const start = markerIndex + match.index
+  const quote = code[start]
+  let end = start + 1
+  while (end < code.length) {
+    if (code[end] === '\\') {
+      end += 2
+      continue
+    }
+    if (code[end] === quote) {
+      end++
+      break
+    }
+    end++
+  }
+  if (code[end - 1] !== quote) {
+    throw new Error('Unterminated CSS injection literal in production bundle')
+  }
+
+  const css = decodeJsStringLiteral(code.slice(start, end))
+  for (const ch of css) {
+    const control = ch.charCodeAt(0)
+    if (control < 32 || control === 127) {
+      throw new Error(`Unexpected control character ${control} in CSS bundle`)
+    }
+  }
+
+  const poolSet = new Set<string>()
+  for (const m of css.matchAll(/\[data-v-[0-9a-f]+\]/g)) poolSet.add(m[0])
+  for (const m of css.matchAll(/[a-z-]+:[^;{}]+;/g)) poolSet.add(m[0])
+  for (const m of css.matchAll(/\.[a-zA-Z0-9_-]+(?:\[data-v-[0-9a-f]+\])?/g)) poolSet.add(m[0])
+  const pool = [...poolSet]
+  let compressed = css
+  const dict: string[] = []
+  for (let k = 0; k < CSS_MAX_TOKENS; k++) {
+    let best: { token: string, gain: number } | null = null
+    for (const token of pool) {
+      if (token.length < 5) continue
+      let count = 0
+      let pos = 0
+      while ((pos = compressed.indexOf(token, pos)) >= 0) {
+        count++
+        pos += 1
+      }
+      if (count < 2) continue
+      const markerLength = k < CSS_SINGLE_MARKERS.length ? 1 : 2
+      const gain = count * (token.length - markerLength) - (token.length + 3)
+      if (gain < 10) continue
+      if (!best || gain > best.gain) best = { token, gain }
+    }
+    if (!best) break
+    const marker = k < CSS_SINGLE_MARKERS.length
+      ? CSS_SINGLE_MARKERS[k]
+      : String.fromCharCode(127) + CSS_EXTRA_MARKERS[k - CSS_SINGLE_MARKERS.length]
+    compressed = compressed.split(best.token).join(marker)
+    dict.push(best.token)
+    pool.splice(pool.indexOf(best.token), 1)
+  }
+
+  if (decodeCompressedCss(compressed, dict) !== css) {
+    throw new Error('CSS token compression failed round-trip verification')
+  }
+
+  const expression = `${buildCssDecoder(dict.length)}(${encodeJsStringLiteral(compressed)},${JSON.stringify(dict)})`
+  return code.slice(0, start) + expression + code.slice(end)
+}
+
 const prependUserscriptBannerPlugin = (): Plugin => ({
   name: 'prepend-userscript-banner',
   apply: 'build',
   enforce: 'post',
-  writeBundle(outputOptions, bundle) {
+  async writeBundle(outputOptions, bundle) {
     const output = bundle['ehunter.iife.js']
 
     if (!output) {
@@ -94,7 +258,20 @@ const prependUserscriptBannerPlugin = (): Plugin => ({
       return null
     }
 
-    writeFileSync(outputPath, `${userscriptBanner}\n${code}`, 'utf-8')
+    // Vite's esbuild pass leaves measurable headroom; a second Terser pass
+    // (with the same license comments preserved) shaves both raw and gzip bytes.
+    const minified = await minifyWithTerser(code, {
+      ecma: 2020,
+      compress: { passes: 3 },
+      mangle: true,
+      format: { comments: 'some' },
+    })
+    if (!minified.code) {
+      throw new Error('Terser produced no output for production bundle')
+    }
+
+    const optimizedCode = compressEmbeddedCss(minified.code)
+    writeFileSync(outputPath, `${userscriptBanner}\n${optimizedCode}`, 'utf-8')
 
     return null
   }
@@ -123,6 +300,11 @@ export default defineConfig({
   },
   define: {
     'process.env.NODE_ENV': JSON.stringify('production'),
+    // 全部 SFC 使用 <script setup>，根组件也在 setup 中返回渲染函数；
+    // 关闭 Vue 的 Options API 生产分支以精简运行时（行为不变）。
+    __VUE_OPTIONS_API__: JSON.stringify(false),
+    __VUE_PROD_DEVTOOLS__: JSON.stringify(false),
+    __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: JSON.stringify(false),
     __EHUNTER_VERSION__: JSON.stringify(pkg.version),
     // 本地时间 MM-DD HH:mm，用来一眼确认装的是哪次构建
     // 显式用东八区：构建机的 node 时区不一定和浏览器一致

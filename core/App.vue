@@ -93,10 +93,21 @@ onMounted(() => {
 
 <style lang="scss">
 // global common css
+@import './style/_tokens';
 @import './style/_responsive';
 @import './style/_variables';
 @import './style/_markdown';
 @import './style/_normalize';
+
+/*
+ * 统一键盘焦点环：放在顶层，覆盖 .ehunter-app 内以及 teleport 到挂载点的弹窗/浮层。
+ * 使用 outline（不参与布局）保证滚动容器、按钮、自定义 role 控件都有可见焦点。
+ */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--eh-focus-color) !important;
+    outline-offset: 2px !important;
+    box-shadow: var(--eh-focus-ring) !important;
+}
 
 .ehunter-app {
     /*
@@ -221,7 +232,7 @@ onMounted(() => {
 
     .slide-fade-enter-active,
     .slide-fade-leave-active {
-        transition: all $general_animtation_time ease;
+        transition: transform $general_animtation_time ease, opacity $general_animtation_time ease;
     }
 
     .slide-fade-enter-from,
@@ -232,7 +243,7 @@ onMounted(() => {
 
     .center-horizontal-fade-enter-active,
     .center-horizontal-fade-leave-active {
-        transition: all $change_mode_time ease;
+        transition: transform $change_mode_time ease, opacity $change_mode_time ease;
     }
 
     .center-horizontal-fade-enter-from,
@@ -243,7 +254,7 @@ onMounted(() => {
 
     .slow-horizontal-fade-enter-active,
     .slow-horizontal-fade-leave-active {
-        transition: all $change_mode_time ease;
+        transition: transform $change_mode_time ease, opacity $change_mode_time ease;
     }
 
     .slow-horizontal-fade-enter-from,
@@ -254,7 +265,7 @@ onMounted(() => {
 
     .loading-horizontal-fade-enter-active,
     .loading-horizontal-fade-leave-active {
-        transition: all 0.5s ease;
+        transition: transform 0.5s ease, opacity 0.5s ease;
     }
 
     .loading-horizontal-fade-enter-from,
@@ -265,7 +276,7 @@ onMounted(() => {
 
     .fast-horizontal-fade-enter-active,
     .fast-horizontal-fade-leave-active {
-        transition: all $fast_change_mode_time ease;
+        transition: transform $fast_change_mode_time ease, opacity $fast_change_mode_time ease;
     }
 
     .fast-horizontal-fade-enter-from,
@@ -276,7 +287,7 @@ onMounted(() => {
 
     .slow-vertical-fade-enter-active,
     .slow-vertical-fade-leave-active {
-        transition: all $change_mode_time ease;
+        transition: transform $change_mode_time ease, opacity $change_mode_time ease;
     }
 
     .slow-vertical-fade-enter-from,
@@ -287,7 +298,7 @@ onMounted(() => {
 
     .slow-opacity-fade-enter-active,
     .slow-opacity-fade-leave-active {
-        transition: all 0.3s ease;
+        transition: opacity 0.3s ease;
     }
 
     .slow-opacity-fade-enter-from,
@@ -297,13 +308,25 @@ onMounted(() => {
 
     .vertical-list-enter-active,
     .vertical-list-leave-active {
-        transition: all 0.5s;
+        transition: transform 0.5s ease, opacity 0.5s ease;
     }
 
     .vertical-list-enter-from,
     .vertical-list-leave-to {
         opacity: 0;
         transform: translateY(10%);
+    }
+}
+
+/* 全局减少动态偏好兜底，覆盖组件内的旋转、过渡和弹层动画 */
+@media (prefers-reduced-motion: reduce) {
+    .ehunter-app *,
+    .ehunter-app *::before,
+    .ehunter-app *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
     }
 }
 </style>

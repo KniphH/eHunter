@@ -1,5 +1,5 @@
 <template>
-  <div v-if="isLoading" class="ehunter-loading">
+  <div v-if="isLoading" class="ehunter-loading" role="status" aria-live="polite" aria-label="Reading, loading">
     <div class="ehunter-loading-view">
       <div class="loading-animation">
         <div class="book">
@@ -11,10 +11,10 @@
       </div>
     </div>
   </div>
-  <div v-else-if="error" class="ehunter-error">
+  <div v-else-if="error" class="ehunter-error" role="alertdialog" aria-modal="true" aria-labelledby="ehunter-init-error-title">
     <div class="error-header">
-      <h3>Initialization Error</h3>
-      <button @click="onClose" class="close-button" aria-label="Close">x</button>
+      <h3 id="ehunter-init-error-title">Initialization Error</h3>
+      <button type="button" @click="onClose" class="close-button" aria-label="Close">x</button>
     </div>
     <p class="feedback-link">
       <strong>Feedback / Bug Report:</strong>
@@ -34,7 +34,7 @@
     <details class="error-details" open>
       <summary>
         <span>Technical Details (for bug reports)</span>
-        <button class="copy-button" @click.stop="copyErrorDetails">{{ copyButtonText }}</button>
+        <button type="button" class="copy-button" :aria-live="'polite'" @click.stop="copyErrorDetails">{{ copyButtonText }}</button>
       </summary>
       <div class="error-info">
         <p><strong>Error:</strong> {{ error.message }}</p>
@@ -356,19 +356,27 @@ $clouds: #ecf0f1;
     flex-direction: column;
     align-items: center;
     justify-content: center;
+    width: 100%;
     height: 100vh;
+    height: 100dvh;
+    background: $body_bg;
 }
 
 .ehunter-error {
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    padding: 20px;
+    box-sizing: border-box;
+    padding: calc(20px + env(safe-area-inset-top, 0px)) calc(20px + env(safe-area-inset-right, 0px)) calc(20px + env(safe-area-inset-bottom, 0px)) calc(20px + env(safe-area-inset-left, 0px));
     background: #333;
     color: #fff;
     min-height: 100vh;
+    min-height: 100dvh;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     text-align: left;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
 }
 
 .error-header {
@@ -394,14 +402,16 @@ $clouds: #ecf0f1;
     font-size: 32px;
     cursor: pointer;
     padding: 0;
-    width: 32px;
-    height: 32px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
     display: flex;
     flex-direction: row;
     align-items: center;
     justify-content: center;
-    border-radius: 4px;
-    transition: background 0.2s;
+    border-radius: 8px;
+    transition: background-color 0.2s ease;
 }
 
 .close-button:hover {
@@ -526,8 +536,9 @@ $clouds: #ecf0f1;
     border: 1px solid rgba(255, 255, 255, 0.35);
     background: rgba(255, 255, 255, 0.08);
     color: #fff;
-    border-radius: 4px;
-    padding: 4px 10px;
+    border-radius: 6px;
+    min-height: 36px;
+    padding: 4px 12px;
     cursor: pointer;
 }
 

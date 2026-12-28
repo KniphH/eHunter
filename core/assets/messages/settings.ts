@@ -20,11 +20,6 @@ export const settings: Record<string, { cn: string, en: string, jp: string }> = 
         en: 'Quick settings',
         jp: 'クイック設定'
     },
-    settingsSuperRes: {
-        cn: '超分',
-        en: 'Super resolution',
-        jp: '超解像'
-    },
     settingsShortcuts: {
         cn: '快捷键',
         en: 'Shortcuts',
@@ -235,6 +230,36 @@ export const settings: Record<string, { cn: string, en: string, jp: string }> = 
         en: 'CANCEL',
         jp: '取り消し'
     },
+    close: {
+        cn: '关闭',
+        en: 'Close',
+        jp: '閉じる'
+    },
+    moveUp: {
+        cn: '上移',
+        en: 'Move up',
+        jp: '上へ移動'
+    },
+    moveDown: {
+        cn: '下移',
+        en: 'Move down',
+        jp: '下へ移動'
+    },
+    closeNotification: {
+        cn: '关闭通知',
+        en: 'Dismiss notification',
+        jp: '通知を閉じる'
+    },
+    valueInputLabel: {
+        cn: '数值',
+        en: 'Value',
+        jp: '値'
+    },
+    notificationStackLabel: {
+        cn: '下载状态通知',
+        en: 'Download status notifications',
+        jp: 'ダウンロード通知'
+    },
     infoTip: {
         cn: '查看说明和关于',
         en: 'Look the Instructions and About',
@@ -245,20 +270,10 @@ export const settings: Record<string, { cn: string, en: string, jp: string }> = 
         en: 'Reset cache and data',
         jp: 'Reset cache and data'
     },
-    githubTip: {
-        cn: '前往项目主页(Github)',
-        en: 'Go to the project home page(Github)',
-        jp: 'プロジェクトのホームページに行く(Github)'
-    },
     instructionsAndAbouts: {
         cn: '说明和关于',
         en: 'Instructions & About',
         jp: '説明と概要'
-    },
-    instructions: {
-        cn: '说明',
-        en: 'Instructions',
-        jp: '説明'
     },
     later: {
         cn: '以后再说',
@@ -275,9 +290,4 @@ export const settings: Record<string, { cn: string, en: string, jp: string }> = 
         en: 'Version',
         jp: 'Version'
     },
-    ContractAuthor: {
-        cn: '联系作者',
-        en: 'Contact author',
-        jp: '作者に連絡する'
-    },
-}
+    }

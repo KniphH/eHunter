@@ -1,0 +1,105 @@
+/*
+ * eHunter 语义化设计 token（运行时 CSS 变量）
+ *
+ * 只作用于插件根节点，避免污染宿主站点；旧 SCSS 变量继续保留并与本表对齐，
+ * 新组件和本轮重做区域优先使用 var(--eh-*)。
+ */
+
+.ehunter-app,
+#ehunter-shadow-mount,
+#ehunter-app,
+.ehunter-container {
+    /* 品牌与语义色（白字对 accent 对比度 5.4:1，满足 WCAG AA） */
+    --eh-color-accent: #18794e;
+    --eh-color-accent-hover: #146c43;
+    --eh-color-accent-active: #105b38;
+    --eh-color-accent-soft: #e8f4ed;
+    --eh-color-accent-soft-border: #b7dfc8;
+    --eh-color-on-accent: #ffffff;
+    --eh-color-accent-contrast: #ffffff;
+
+    --eh-color-danger: #b3261e;
+    --eh-color-danger-hover: #962019;
+    --eh-color-danger-soft: #fdecea;
+    --eh-color-warning: #8a5a00;
+    --eh-color-success: #18794e;
+
+    --eh-color-bg: #333333;
+    --eh-color-bg-elevated: #3f444c;
+    --eh-color-surface: #ffffff;
+    --eh-color-surface-muted: #f3f7fb;
+    --eh-color-surface-subtle: #edf3fa;
+    --eh-color-border: #d5dfe9;
+    --eh-color-border-strong: #b8c6d5;
+    --eh-color-overlay: rgba(15, 23, 42, 0.58);
+
+    --eh-color-text: #1d2b3f;
+    --eh-color-text-secondary: #44546a;
+    --eh-color-text-muted: #5d6b80;
+    --eh-color-text-on-dark: #f4f7fa;
+    --eh-color-text-on-dark-muted: #d3dbe5;
+
+    /* 焦点环：深浅底都能看清 */
+    --eh-focus-color: #0b63ce;
+    --eh-focus-contrast: #ffffff;
+    --eh-focus-ring: 0 0 0 2px var(--eh-focus-contrast), 0 0 0 4px var(--eh-focus-color);
+
+    /* 字号 */
+    --eh-font-size-xs: 11px;
+    --eh-font-size-caption: 12px;
+    --eh-font-size-sm: 13px;
+    --eh-font-size-base: 14px;
+    --eh-font-size-md: 16px;
+    --eh-font-size-lg: 18px;
+    --eh-font-size-title: 22px;
+    --eh-line-height-tight: 1.25;
+    --eh-line-height-base: 1.5;
+
+    /* 间距 */
+    --eh-space-1: 4px;
+    --eh-space-2: 8px;
+    --eh-space-3: 12px;
+    --eh-space-4: 16px;
+    --eh-space-5: 20px;
+    --eh-space-6: 24px;
+    --eh-space-8: 32px;
+
+    /* 圆角 */
+    --eh-radius-xs: 4px;
+    --eh-radius-sm: 6px;
+    --eh-radius-md: 8px;
+    --eh-radius-lg: 12px;
+    --eh-radius-xl: 16px;
+    --eh-radius-pill: 999px;
+
+    /* 阴影 */
+    --eh-shadow-sm: 0 1px 4px rgba(15, 23, 42, 0.12);
+    --eh-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.18);
+    --eh-shadow-lg: 0 20px 56px rgba(15, 23, 42, 0.28);
+
+    /* 层级 */
+    --eh-z-base: 1;
+    --eh-z-sticky: 100;
+    --eh-z-dropdown: 300;
+    --eh-z-overlay: 500;
+    --eh-z-modal: 600;
+    --eh-z-toast: 700;
+    --eh-z-tooltip: 800;
+
+    /* 动效 */
+    --eh-duration-fast: 120ms;
+    --eh-duration-normal: 200ms;
+    --eh-duration-slow: 320ms;
+    --eh-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+    --eh-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+    /* 触控目标 */
+    --eh-touch-target: 44px;
+
+    /* 安全区与动态视口（兼容旧浏览器） */
+    --eh-safe-top: env(safe-area-inset-top, 0px);
+    --eh-safe-right: env(safe-area-inset-right, 0px);
+    --eh-safe-bottom: env(safe-area-inset-bottom, 0px);
+    --eh-safe-left: env(safe-area-inset-left, 0px);
+    --eh-viewport-height: 100dvh;
+}

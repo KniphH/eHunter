@@ -257,7 +257,10 @@ const VERIFY_READY_KEY = 'ehunter:verify-ready'
  * 验证已经完成时的统一收尾：关窗口、让失败的图片重试、收起卡片。
  */
 function handleVerifyPassed(): void {
-    if (challengeState.passed) {
+    // active 为 false 说明用户已经手动关闭/收起了验证卡片（dismissChallenge/
+    // closeChallenge 会把 active 置 false）。此时迟到的 storage 事件或在途探测
+    // 结果不能再把卡片重新激活、触发 retryAllToken，否则等于撤销用户的关闭操作。
+    if (!challengeState.active || challengeState.passed) {
         return
     }
     stopProbing()
@@ -312,6 +315,12 @@ async function tick(): Promise<void> {
     const passed = verifyWindow
         ? verifyWindowPassed()
         : !(await probeIsChallenge(challengeState.url))
+    // await 期间用户可能已经关闭卡片（stopProbing + active=false）。
+    // 陈旧的探测结果不能再触发收尾，否则会重新置 passed、自增 retryAllToken
+    // 并安排 closeChallenge，把用户的关闭动作覆盖掉。
+    if (!probing || !challengeState.active || challengeState.passed) {
+        return
+    }
     if (!passed) {
         return
     }

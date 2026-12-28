@@ -127,13 +127,48 @@ export function removeScriptValue(key: string): boolean {
 }
 
 /**
+ * 本脚本所有持久化键的统一前缀。
+ *
+ * 清空时靠它来区分「自己的键」和「宿主站点自己的键」——
+ * localStorage 是按 origin 共享的，e-hentai / nhentai / pixiv 的登录态、
+ * 阅读进度、站点偏好全在同一份存储里，删错一个就是不可恢复的数据丢失。
+ */
+const SCRIPT_KEY_PREFIX = 'ehunter'
+
+/**
  * 清空本脚本自己的键。
  *
  * 不能直接 `localStorage.clear()`：那会连站点自己的数据一起清掉。
- * 所以只清 `keys` 里显式列出的键，GM 侧再多清一遍 GM_listValues 里以 `ehunter` 开头的。
+ * 所以：
+ *   - 显式列出的 keys 先删（兼容历史遗留的非 ehunter 前缀键）；
+ *   - localStorage 侧按 `ehunter` 前缀扫一遍。**这一步不能省**——
+ *     原来只删 keys 里列出的键，而 `storageClear()` 传的是空数组，
+ *     等于在没法用 GM 存储的环境（iOS Userscripts 等）里什么都没清。
+ *   - GM 侧再多清一遍 GM_listValues 里以 `ehunter` 开头的。
  */
-export function clearScriptStorage(keys: string[]): void {
+export function clearScriptStorage(keys: string[] = []): void {
     keys.forEach((key) => removeScriptValue(key))
+    /*
+     * 先收集再删：localStorage 的 length 与索引在删除过程中会实时变化，
+     * 边遍历边删会跳过一半的键。
+     */
+    try {
+        const storage = window.localStorage
+        const matched: string[] = []
+        for (let i = 0; i < storage.length; i++) {
+            const key = storage.key(i)
+            if (key && key.startsWith(SCRIPT_KEY_PREFIX)) {
+                matched.push(key)
+            }
+        }
+        matched.forEach((key) => {
+            try {
+                storage.removeItem(key)
+            } catch (e) {
+            }
+        })
+    } catch (e) {
+    }
     const gmList = gmApi('GM_listValues')
     const gmDelete = gmApi('GM_deleteValue')
     if (!gmList || !gmDelete) {
@@ -145,7 +180,7 @@ export function clearScriptStorage(keys: string[]): void {
             return
         }
         all.forEach((key: unknown) => {
-            if (typeof key === 'string' && key.startsWith('ehunter')) {
+            if (typeof key === 'string' && key.startsWith(SCRIPT_KEY_PREFIX)) {
                 try {
                     gmDelete(key)
                 } catch (e) {

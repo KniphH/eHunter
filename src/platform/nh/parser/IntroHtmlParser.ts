@@ -20,8 +20,12 @@ export class IntroHtmlParser {
 
     private parseData() {
         Array.prototype.slice.call(this.html.querySelectorAll('.gallerythumb'), 0).forEach(i => {
-            const thumbSrc = i.children[0].getAttribute('data-x-src');
-            const thumbHeight = i.children[0].getAttribute('height') * 1;
+            // 构造函数把 src= 统一改名成 x-src=、data-src= 改名成 data-x-src=。
+            // 现网缩略图是纯 <img src="...">（没有 data-src），改名后只剩 x-src，
+            // 只取 data-x-src 会得到 null，缩略图栏整张空白，所以两个属性都要兜底。
+            const thumbImg = i.children[0];
+            const thumbSrc = thumbImg.getAttribute('data-x-src') || thumbImg.getAttribute('x-src') || '';
+            const thumbHeight = thumbImg.getAttribute('height') * 1;
             const thumbWidth = i.children[0].getAttribute('width') * 1;
             const pageUrl = i.getAttribute('href');
             this.imgPageInfos.push({

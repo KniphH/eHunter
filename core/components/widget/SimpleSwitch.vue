@@ -1,13 +1,20 @@
 <template>
-<div class="switch" @click="emit('change', !active)">
-    <div :class="{ 'track': true, active }"></div>
-    <div :class="{ 'thumb': true, active }"></div>
-</div>
+<button
+    type="button"
+    class="switch"
+    role="switch"
+    :aria-checked="active ? 'true' : 'false'"
+    :aria-label="ariaLabel"
+    @click="emit('change', !active)">
+    <span :class="{ 'track': true, active }" aria-hidden="true"></span>
+    <span :class="{ 'thumb': true, active }" aria-hidden="true"></span>
+</button>
 </template>
 
 <script setup lang="ts">
-const props = defineProps<{
+defineProps<{
   active: boolean
+  ariaLabel?: string
 }>()
 
 const emit = defineEmits(['change'])
@@ -17,12 +24,10 @@ const emit = defineEmits(['change'])
 @import "../../style/_responsive";
 @import "../../style/_variables";
 
-* div {
-    display: flex;
-}
 .switch {
     /* 宿主站点（Bootstrap 等）会改 input/div 的盒模型与间距，开关会被推偏。
-       18comic 上就出现了「滑块跑到轨道外面」的错位，这里把尺寸和定位钉死。 */
+       18comic 上就出现了「滑块跑到轨道外面」的错位，这里把尺寸和定位钉死。
+       视觉仍是 28×20，::before 把点击热区扩到 44×44。 */
     width: 28px !important;
     min-width: 28px !important;
     max-width: 28px !important;
@@ -30,10 +35,22 @@ const emit = defineEmits(['change'])
     flex: 0 0 auto !important;
     margin: auto 15px !important;
     padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
     position: relative !important;
     box-sizing: content-box !important;
     cursor: pointer;
+    display: flex;
+    align-items: center;
+
+    &::before {
+        content: '';
+        position: absolute;
+        inset: -12px;
+    }
+
     > .track {
+        display: flex;
         height: 14px !important;
         width: 100% !important;
         box-sizing: border-box !important;
@@ -41,12 +58,13 @@ const emit = defineEmits(['change'])
         padding: 0 !important;
         border-radius: 30px;
         background: $switch_track_disabled_color;
-        transition: all .45s cubic-bezier(.23,1,.32,1);
+        transition: background-color 0.25s cubic-bezier(.23,1,.32,1);
         &.active {
            background: $switch_track_enabled_color;
         }
     }
     > .thumb {
+        display: flex;
         position: absolute !important;
         width: 20px !important;
         height: 20px !important;
@@ -56,7 +74,7 @@ const emit = defineEmits(['change'])
         border: 0 !important;
         background: $switch_thumb_disabled_color;
         border-radius: 50%;
-        transition: all 0.45s cubic-bezier(.23,1,.32,1);
+        transition: left 0.25s cubic-bezier(.23,1,.32,1), background-color 0.25s cubic-bezier(.23,1,.32,1);
         left: 0;
         top: 50%;
         transform: translate(-50%, -50%);

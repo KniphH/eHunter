@@ -1,8 +1,12 @@
 <template>
     <div ref="root" class="thumb-view">
-        <div v-if="thumbInfo" class="thumb-stage" :style="stageStyle">
+        <div
+            v-if="thumbInfo"
+            class="thumb-stage"
+            :class="isSpirit ? 'thumb-stage-spirit' : 'thumb-stage-image'"
+            :style="stageStyle">
             <div
-                v-if="thumbInfo.mode === ThumbMode.SPIRIT"
+                v-if="isSpirit"
                 class="thumb-sprite"
                 :style="spriteStyle"></div>
             <img v-else class="thumb-image" :src="thumbInfo.src" alt="" draggable="false" />
@@ -11,8 +15,48 @@
     </div>
 </template>
 
+<script lang="ts">
+/*
+ * 模块级共享 ResizeObserver 必须放在普通 <script> 块里：
+ * <script setup> 的顶层声明会被编译进每个组件实例的 setup()，
+ * 写在那里的「单例」变量每个 ThumbView 实例都会重新初始化，无法跨实例共享。
+ * 所有 SPIRIT 缩略图共用这一个观察者，回调按 root 元素分发。
+ */
+let sharedResizeObserver: ResizeObserver | null = null
+const resizeCallbacks = new WeakMap<HTMLElement, () => void>()
+
+function getSharedResizeObserver(): ResizeObserver | null {
+    if (sharedResizeObserver || typeof ResizeObserver === 'undefined') {
+        return sharedResizeObserver
+    }
+    sharedResizeObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+            const callback = resizeCallbacks.get(entry.target as HTMLElement)
+            if (callback) {
+                callback()
+            }
+        }
+    })
+    return sharedResizeObserver
+}
+
+function observeThumbRoot(root: HTMLElement, onResize: () => void): void {
+    const observer = getSharedResizeObserver()
+    if (!observer) {
+        return
+    }
+    resizeCallbacks.set(root, onResize)
+    observer.observe(root)
+}
+
+function unobserveThumbRoot(root: HTMLElement): void {
+    sharedResizeObserver?.unobserve(root)
+    resizeCallbacks.delete(root)
+}
+</script>
+
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ThumbMode, type ThumbInfo } from '../model/model'
 
 const defaultThumbWidth = 100
@@ -26,7 +70,8 @@ const props = defineProps<{
 const root = ref<HTMLElement | null>(null)
 const containerWidth = ref(0)
 const containerHeight = ref(0)
-let resizeObserver: ResizeObserver | null = null
+
+const isSpirit = computed(() => props.thumbInfo?.mode === ThumbMode.SPIRIT)
 
 const thumbWidth = computed(() => {
     const width = props.thumbInfo?.width || 0
@@ -48,7 +93,12 @@ const stageScale = computed(() => {
     return Number.isFinite(scale) && scale > 0 ? scale : 1
 })
 
+// SPIRIT 雪碧图需要按容器尺寸做 transform 缩放裁切；
+// IMG 模式舞台直接铺满容器，由 <img> 的 object-fit 适配，不依赖测量。
 const stageStyle = computed(() => {
+    if (!isSpirit.value) {
+        return {}
+    }
     return {
         width: `${thumbWidth.value}px`,
         height: `${thumbHeight.value}px`,
@@ -72,22 +122,36 @@ function updateContainerSize() {
     containerHeight.value = root.value.clientHeight
 }
 
-onMounted(() => {
-    updateContainerSize()
-    if (!root.value || typeof ResizeObserver === 'undefined') {
+// SPIRIT 模式的尺寸观察走普通 <script> 块里的模块级共享 RO（见文件顶部）；
+// IMG 模式不注册任何观察。
+function observeRoot() {
+    if (!root.value || !isSpirit.value) {
         return
     }
-    resizeObserver = new ResizeObserver(() => {
-        updateContainerSize()
-    })
-    resizeObserver.observe(root.value)
+    observeThumbRoot(root.value, updateContainerSize)
+}
+
+function unobserveRoot() {
+    if (!root.value) {
+        return
+    }
+    unobserveThumbRoot(root.value)
+}
+
+onMounted(() => {
+    // 先同步量一次，避免首帧 scale=1 闪一下；随后交给共享 RO 跟随变化
+    updateContainerSize()
+    observeRoot()
+})
+
+// 同一实例的模式在运行时切换时，重新决定是否需要观察
+watch(isSpirit, () => {
+    unobserveRoot()
+    observeRoot()
 })
 
 onBeforeUnmount(() => {
-    if (resizeObserver) {
-        resizeObserver.disconnect()
-        resizeObserver = null
-    }
+    unobserveRoot()
 })
 </script>
 
@@ -120,6 +184,12 @@ onBeforeUnmount(() => {
 
         > .thumb-image {
             object-fit: contain;
+        }
+
+        // IMG 模式不做 JS 缩放：舞台直接铺满，图片 object-fit 居中适配
+        &.thumb-stage-image {
+            width: 100%;
+            height: 100%;
         }
     }
 

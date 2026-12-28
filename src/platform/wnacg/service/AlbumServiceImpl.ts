@@ -143,6 +143,11 @@ export class WNACGAlbumServiceImpl implements AlbumService {
         const slideAid = await this.resolveSlideAid()
         if (slideAid) {
           this.albumId = slideAid
+          // 初始 introUrl 是按 URL 里的 view-id 拼的（/photos-index-aid-<viewId>.html），
+          // 那个页面没有相册缩略图（实测 0 个 gallary_item）。解析出真正的 slide-aid
+          // 后必须同步成相册 index 页，否则 fetchIntroThumbs 首屏取到空页、缩略图全部
+          // 退化成整图地址，分页也会用错 aid。
+          this.introUrl = `${window.location.origin}/photos-index-aid-${slideAid}.html`
           this.imgListUrl = `/photos-item-aid-${slideAid}.html`
           this.imgListItems = await this.fetchImgList()
         }
@@ -326,7 +331,7 @@ export class WNACGAlbumServiceImpl implements AlbumService {
   /** 从单个 view 页的 HTML 里取图片地址：优先 #picarea，其次 .photo */
   private parseViewPageImage(htmlText: string): string {
     const picarea = /<img[^>]*id=["']picarea["'][^>]*>/i.exec(htmlText)
-      || /<img[^>]*class=["'][^"']*photo[^"']*["'][^>]*>/i.exec(htmlText)
+      || /<img[^>]*class=["'][^"']*\bphoto\b[^"']*["'][^>]*>/i.exec(htmlText)
     const tag = picarea ? picarea[0] : ''
     const srcMatch = tag ? /src=["']([^"']+)["']/i.exec(tag) : null
     const raw = srcMatch ? srcMatch[1] : ''

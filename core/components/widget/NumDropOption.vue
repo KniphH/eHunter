@@ -1,9 +1,10 @@
 <template>
     <div class="num-drop-option">
-        <DropOption :list="dropOptions" :has-custom-option="true" :cur-val="formatName(props.curVal)" @change="onDropOptionChange"
+        <DropOption :list="dropOptions" :has-custom-option="true" :cur-val="formatName(props.curVal)" :aria-label="ariaLabel" @change="onDropOptionChange"
             :format-fn="props.formatFn" />
         <PopSlider :active="popSliderActive" :init="props.curVal" :is-float="props.isFloat" :max="props.max" :min="props.min"
-            :step="1" @change="onPopSliderChange" @close="onClosePopSlider" />
+            :step="props.isFloat ? 0.1 : 1" :precision="props.isFloat ? 2 : 0" :aria-label="ariaLabel"
+            @change="onPopSliderChange" @close="onClosePopSlider" />
     </div>
 </template>
 
@@ -20,6 +21,7 @@ const props = withDefaults(defineProps<{
     formatFn?: (val: number) => string,
     suffix?: string,
     isFloat?: boolean,
+    ariaLabel?: string,
 }>(), {
     isFloat: false
 })

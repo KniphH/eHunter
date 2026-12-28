@@ -62,12 +62,18 @@ export function pickBookSpreadAnchorPage(spread: BookSpreadPageIndex[] | undefin
 }
 
 export function getAdjacentBookPageIndex(config: BookSpreadConfig, curPageIndex: number, spreadDelta: number): number {
-    const spreads = buildBookSpreads(config)
+    const normalized = normalizeConfig(config)
+    const spreads = buildBookSpreads(normalized)
     const currentSpreadIndex = findBookSpreadIndexByPage(spreads, curPageIndex)
     const targetSpreadIndex = Math.max(0, Math.min(spreads.length - 1, currentSpreadIndex + spreadDelta))
+    // 尾部哨兵页 pageCount（末屏空白/封底占位）会被 pickBookSpreadAnchorPage 的
+    // `page >= 0` 过滤当成真实页返回；这里统一收敛到合法真实页区间 [0, pageCount-1]，
+    // 与同函数「目标 spread 未变化」分支的 clamp 保持一致，避免跨页导航返回越界下标。
+    const clampToRealPage = (value: number): number =>
+        Math.max(0, Math.min(normalized.pageCount - 1, value))
     if (targetSpreadIndex === currentSpreadIndex) {
-        return Math.max(0, Math.min(config.pageCount - 1, curPageIndex))
+        return clampToRealPage(curPageIndex)
     }
     const targetSpread = spreads[targetSpreadIndex]
-    return pickBookSpreadAnchorPage(targetSpread, curPageIndex)
+    return clampToRealPage(pickBookSpreadAnchorPage(targetSpread, curPageIndex))
 }

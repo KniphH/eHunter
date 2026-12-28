@@ -75,8 +75,12 @@ export async function initializeWithTimeout(
   albumServiceWithStepReporter.setInitializationStepReporter?.(upsertStep)
 
   // Create timeout promise
+  // 定时器 id 必须保存并在 race 结束后清除：否则 init 成功/失败后 120s 定时器仍会触发，
+  // 对已结束的初始化误调 failCurrentStep，并构造/丢弃一个 InitializationError（泄漏 + 误改步骤状态）。
+  let timeoutId: number | null = null
   const timeoutPromise = new Promise<never>((_, reject) => {
-    setTimeout(() => {
+    timeoutId = window.setTimeout(() => {
+      timeoutId = null
       if (!steps.some(step => step.status === 'failed')) {
         failCurrentStep(`Timed out after ${TIMEOUT_MS / 1000} seconds`)
       }
@@ -121,5 +125,10 @@ export async function initializeWithTimeout(
       window.location.href,
       steps
     )
+  } finally {
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId)
+      timeoutId = null
+    }
   }
 }

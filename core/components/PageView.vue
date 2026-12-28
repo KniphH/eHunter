@@ -11,7 +11,9 @@
     @touchend="onTouchEnd"
     @touchcancel="onTouchCancel">
     <div class="layer preview-layer">
-        <ThumbView class="preview-thumb" :thumb-info="store.thumbInfos[index]" />
+        <!-- 远离视口的页不挂载完整缩略图（图片/雪碧图 + 尺寸观察），由滚动容器按近屏窗口控制；
+             缺省 true，书页模式与预加载槽位行为不变 -->
+        <ThumbView v-if="thumbActive" class="preview-thumb" :thumb-info="store.thumbInfos[index]" />
     </div>
     <div class="layer loading-layer">
         <h6 class="index">{{ index + 1 }}</h6>
@@ -176,11 +178,15 @@ if (!sharedMagnifierSessionHost[MAGNIFIER_SESSION_KEY]) {
 }
 const magnifierSessionState = sharedMagnifierSessionHost[MAGNIFIER_SESSION_KEY] as MagnifierSessionPreference
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
     index: number,
     active: boolean,
     activeLoad?: boolean,
-}>()
+    /** 是否挂载预览缩略图；false 时只保留黑色预览层与页码，供远屏页省掉缩略图开销 */
+    thumbActive?: boolean,
+}>(), {
+    thumbActive: true,
+})
 
 const emit = defineEmits(['clickBackground', 'toggleOddEven'])
 const albumService = <AlbumService>inject(NameAlbumService)
@@ -284,7 +290,7 @@ const {
 } = useTouchLongPress({
     touchLongPressMs,
     touchMoveTolerance,
-    shouldHandle: () => !isBookMode.value && !isDesktopPointer.value,
+    shouldHandle: () => !isDesktopPointer.value,
     onLongPress: (x, y) => openMenuAt(x, y),
 })
 
@@ -477,7 +483,7 @@ span {
     bottom: 0;
     left: 0;
     right: 0;
-    transition: all 0.3s ease;
+    transition: opacity 0.3s ease, transform 0.3s ease;
     overflow: visible;
     > .layer {
         position: absolute;
@@ -584,7 +590,7 @@ span {
         align-items: flex-start;
         padding: 8px 12px;
         color: rgba(0, 0, 0, 0.82);
-        transition: all 0.2s ease;
+        transition: background-color 0.2s ease, opacity 0.2s ease;
         width: 100%;
         font-size: 13px;
 

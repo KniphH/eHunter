@@ -90,100 +90,237 @@ function toImageBlob(bytes: Uint8Array): Blob {
     return new Blob([bytes as unknown as BlobPart], { type })
 }
 
-export function fetchImageByGM(url: string): Promise<Blob> {
+export interface ImageFetchOptions {
+    /** 整个拉取流程（包含 fetch 失败后再走 GM）的总超时 */
+    timeoutMs?: number
+    /** 页面卸载 / 新会话接管时中止仍在飞的请求，避免旧请求继续占带宽 */
+    signal?: AbortSignal
+}
+
+const DEFAULT_GM_TIMEOUT_MS = 90000
+
+function createFetchGuard(options?: ImageFetchOptions): {
+    signal: AbortSignal
+    timedOut: () => boolean
+    timedOutError: () => Error
+    dispose: () => void
+} {
+    const external = options?.signal
+    const controller = new AbortController()
+    let timer: number | null = null
+    let timedOut = false
+    const onExternalAbort = () => controller.abort()
+    if (external) {
+        if (external.aborted) {
+            controller.abort()
+        } else {
+            external.addEventListener('abort', onExternalAbort, { once: true })
+        }
+    }
+    const timeoutMs = options?.timeoutMs
+    if (timeoutMs && timeoutMs > 0 && !controller.signal.aborted) {
+        timer = window.setTimeout(() => {
+            timedOut = true
+            controller.abort()
+        }, timeoutMs)
+    }
+    return {
+        signal: controller.signal,
+        timedOut: () => timedOut,
+        timedOutError: () => new Error('TIMEOUT'),
+        dispose: () => {
+            if (timer !== null) {
+                window.clearTimeout(timer)
+                timer = null
+            }
+            external?.removeEventListener('abort', onExternalAbort)
+        },
+    }
+}
+
+export function fetchImageByGM(url: string, options?: ImageFetchOptions): Promise<Blob> {
     const gmXhr = (globalThis as any).GM_xmlhttpRequest
     if (typeof gmXhr !== 'function') {
         return Promise.reject(new Error('GM_XHR_NOT_AVAILABLE'))
     }
+    if (options?.signal?.aborted) {
+        return Promise.reject(new Error('ABORTED'))
+    }
     return new Promise<Blob>((resolve, reject) => {
-        gmXhr({
-            method: 'GET',
-            url,
-            responseType: 'arraybuffer',
-            timeout: 30000,
-            headers: buildImageHeaders(url),
-            onload: (resp: any) => {
-                if (!resp || resp.status < 200 || resp.status >= 300) {
-                    reject(new Error(`HTTP_${resp && resp.status ? resp.status : 'UNKNOWN'}`))
-                    return
-                }
-                const bytes = toBytes(resp.response)
-                if (!bytes) {
-                    reject(new Error('GM_XHR_BAD_RESPONSE'))
-                    return
-                }
-                try {
-                    resolve(toImageBlob(bytes))
-                } catch (error) {
-                    reject(error as Error)
-                }
-            },
-            onerror: () => reject(new Error('GM_XHR_ERROR')),
-            ontimeout: () => reject(new Error('GM_XHR_TIMEOUT')),
-            onabort: () => reject(new Error('GM_XHR_ABORT')),
-        })
+        let settled = false
+        let request: any = null
+        const signal = options?.signal
+        const cleanup = () => {
+            signal?.removeEventListener('abort', onAbort)
+        }
+        const finishResolve = (blob: Blob) => {
+            if (settled) { return }
+            settled = true
+            cleanup()
+            resolve(blob)
+        }
+        const finishReject = (error: Error) => {
+            if (settled) { return }
+            settled = true
+            cleanup()
+            reject(error)
+        }
+        const onAbort = () => {
+            try {
+                request?.abort?.()
+            } catch (e) {
+                // ignore abort error
+            }
+            finishReject(new Error('ABORTED'))
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        try {
+            request = gmXhr({
+                method: 'GET',
+                url,
+                responseType: 'arraybuffer',
+                timeout: Math.max(1, options?.timeoutMs || DEFAULT_GM_TIMEOUT_MS),
+                headers: buildImageHeaders(url),
+                onload: (resp: any) => {
+                    if (!resp || resp.status < 200 || resp.status >= 300) {
+                        finishReject(new Error(`HTTP_${resp && resp.status ? resp.status : 'UNKNOWN'}`))
+                        return
+                    }
+                    const bytes = toBytes(resp.response)
+                    if (!bytes) {
+                        finishReject(new Error('GM_XHR_BAD_RESPONSE'))
+                        return
+                    }
+                    try {
+                        finishResolve(toImageBlob(bytes))
+                    } catch (error) {
+                        finishReject(error as Error)
+                    }
+                },
+                onerror: () => finishReject(new Error('GM_XHR_ERROR')),
+                ontimeout: () => finishReject(new Error('GM_XHR_TIMEOUT')),
+                onabort: () => finishReject(new Error('GM_XHR_ABORT')),
+            })
+        } catch (error) {
+            finishReject(error instanceof Error ? error : new Error(String(error)))
+        }
+        if (signal?.aborted) {
+            onAbort()
+        }
     })
 }
 
 /**
  * @param tag 只影响状态浮层里这条请求被归到哪一类（兜底通道 / 超分），不影响行为
  */
-export async function fetchImageBlob(url: string, tag: 'blob' | 'superres' = 'blob'): Promise<Blob> {
+export async function fetchImageBlob(url: string, tag: 'blob' | 'superres' = 'blob', options?: ImageFetchOptions): Promise<Blob> {
     const startedAt = performance.now()
     const report = (ok: boolean, bytes: number, note: string) => {
         reportNet({ channel: tag, url, ms: performance.now() - startedAt, bytes, ok, note })
     }
-    /**
-     * blob:/data: 是本地文件夹那种情况生成的地址，GM_xmlhttpRequest 根本不支持，
-     * 先试一遍只会多一次失败和一条日志，这里直接走 fetch。
-     */
-    if (url.startsWith('blob:') || url.startsWith('data:')) {
-        const response = await fetch(url)
-        if (!response.ok) {
-            throw new Error(`HTTP_${response.status}`)
+    const guard = createFetchGuard(options)
+    const deadline = options?.timeoutMs ? startedAt + options.timeoutMs : 0
+    const canceledByCaller = () => !!options?.signal?.aborted && !guard.timedOut()
+    const throwGuarded = (fallback: Error): never => {
+        if (guard.timedOut()) {
+            throw guard.timedOutError()
         }
-        const blob = toImageBlob(new Uint8Array(await response.arrayBuffer()))
-        report(true, blob.size, 'fetch')
-        return blob
-    }
-    /*
-     * 先用 fetch，失败再退回 GM。
-     *
-     * 之前的顺序是 GM 优先——而 GM_xmlhttpRequest **不走浏览器 HTTP 缓存**，
-     * 于是页面上已经加载过的图，超分/兜底再取一次就是实打实又下了一遍，
-     * 大图上每次多几 MB 流量。
-     * fetch 走的是页面自己的网络栈，同源图或带 CORS 头的源会直接命中缓存，零流量；
-     * 没有 CORS 头的源会在这里抛错，再交给 GM 绕过限制，行为与原来一致。
-     */
-    let fetchError: unknown = null
-    try {
-        const response = await fetch(url)
-        if (!response.ok) {
-            throw new Error(`HTTP_${response.status}`)
+        if (guard.signal.aborted && canceledByCaller()) {
+            throw new Error('ABORTED')
         }
-        const blob = toImageBlob(new Uint8Array(await response.arrayBuffer()))
-        report(true, blob.size, 'fetch')
-        return blob
-    } catch (error) {
-        fetchError = error
+        throw fallback
     }
     try {
-        const blob = await fetchImageByGM(url)
-        report(true, blob.size, 'GM')
-        return blob
-    } catch (gmError) {
-        {
+        /**
+         * blob:/data: 是本地文件夹那种情况生成的地址，GM_xmlhttpRequest 根本不支持，
+         * 先试一遍只会多一次失败和一条日志，这里直接走 fetch。
+         */
+        if (url.startsWith('blob:') || url.startsWith('data:')) {
+            let response: Response
+            try {
+                response = await fetch(url, { signal: guard.signal })
+            } catch (error) {
+                const fallback = error instanceof Error ? error : new Error(String(error))
+                if (!canceledByCaller()) {
+                    report(false, 0, guard.timedOut() ? 'TIMEOUT' : (fallback.message || 'fetch failed'))
+                }
+                return throwGuarded(fallback)
+            }
+            if (!response.ok) {
+                const error = new Error(`HTTP_${response.status}`)
+                report(false, 0, error.message)
+                throw error
+            }
+            try {
+                const blob = toImageBlob(new Uint8Array(await response.arrayBuffer()))
+                report(true, blob.size, 'fetch')
+                return blob
+            } catch (error) {
+                const fallback = error instanceof Error ? error : new Error(String(error))
+                report(false, 0, fallback.message)
+                throw fallback
+            }
+        }
+        /*
+         * 先用 fetch，失败再退回 GM。
+         *
+         * 之前的顺序是 GM 优先——而 GM_xmlhttpRequest **不走浏览器 HTTP 缓存**，
+         * 于是页面上已经加载过的图，超分/兜底再取一次就是实打实又下了一遍，
+         * 大图上每次多几 MB 流量。
+         * fetch 走的是页面自己的网络栈，同源图或带 CORS 头的源会直接命中缓存，零流量；
+         * 没有 CORS 头的源会在这里抛错，再交给 GM 绕过限制，行为与原来一致。
+         */
+        let fetchError: unknown = null
+        try {
+            const response = await fetch(url, { signal: guard.signal })
+            if (!response.ok) {
+                throw new Error(`HTTP_${response.status}`)
+            }
+            const blob = toImageBlob(new Uint8Array(await response.arrayBuffer()))
+            report(true, blob.size, 'fetch')
+            return blob
+        } catch (error) {
+            fetchError = error
+            // 超时/外部取消时不要再往下触发一条 GM 请求
+            if (guard.signal.aborted) {
+                const fallback = error instanceof Error ? error : new Error(String(error))
+                if (!canceledByCaller()) {
+                    report(false, 0, guard.timedOut() ? 'TIMEOUT' : (fallback.message || 'fetch failed'))
+                }
+                return throwGuarded(fallback)
+            }
+        }
+        try {
+            const remainingMs = options?.timeoutMs
+                ? Math.max(1, Math.ceil(deadline - performance.now()))
+                : DEFAULT_GM_TIMEOUT_MS
+            const blob = await fetchImageByGM(url, {
+                timeoutMs: remainingMs,
+                signal: guard.signal,
+            })
+            report(true, blob.size, 'GM')
+            return blob
+        } catch (gmError) {
             // 两边都失败时，GM 的报错更有信息量（那是我们自己发起的请求，能拿到状态码）
+            if (guard.timedOut()) {
+                report(false, 0, 'TIMEOUT')
+                throw guard.timedOutError()
+            }
+            if (guard.signal.aborted && canceledByCaller()) {
+                throw new Error('ABORTED')
+            }
             const gmMessage = gmError instanceof Error ? gmError.message : ''
             const thrown = (gmMessage && gmMessage !== 'GM_XHR_NOT_AVAILABLE' ? gmError : fetchError) as Error
             report(false, 0, String((thrown && thrown.message) || thrown))
             throw thrown
         }
+    } finally {
+        guard.dispose()
     }
 }
 
 /** 拉成 blob URL，调用方负责 revokeObjectURL */
-export async function fetchImageObjectUrl(url: string): Promise<string> {
-    const blob = await fetchImageBlob(url)
+export async function fetchImageObjectUrl(url: string, options?: ImageFetchOptions): Promise<string> {
+    const blob = await fetchImageBlob(url, 'blob', options)
     return URL.createObjectURL(blob)
 }

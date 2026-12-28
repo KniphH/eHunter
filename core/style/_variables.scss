@@ -2,14 +2,14 @@
 $primary_color: hsl(145, 63%, 49%);
 $light_primary_color: hsl(145, 63%, 60%);
 $split_grey: #DDDDDD;
-$accent_color: hsl(145, 63%, 42%);
+$accent_color: #18794e;
 $background_grey: #EEEEEE;
 $contrast_color: #f1c40f;
 $table_grey: #f7f7f7;
 $text_grey: #777777;
 
 $slider_track_bg: #bdbdbd;
-$slider_track_fill_color: hsl(145, 63%, 42%);
+$slider_track_fill_color: #18794e;
 $slider_thumb_color: hsl(145, 63%, 49%);
 
 $flat_button_positive_color: hsl(145, 63%, 49%);
@@ -18,7 +18,7 @@ $flat_button_positive_dark_color: darken($flat_button_positive_color, 10%);
 $flat_button_negative_color: #AAAAAA;
 $flat_button_negative_light_color: lighten($flat_button_negative_color, 10%);
 $flat_button_negative_dark_color: darken($flat_button_negative_color, 10%);
-$flat_button_plain_color: hsl(145, 63%, 42%);
+$flat_button_plain_color: #18794e;
 $flat_button_plain_light_color: lighten($flat_button_plain_color, 10%);
 $flat_button_plain_dark_color: darken($flat_button_plain_color, 10%);
 $flat_button_warning_color: #e74c3c;
@@ -43,7 +43,7 @@ $pagination_icon_hovered_color: white;
 $pagination_item_text_normal_color: #c9cacf;
 $pagination_item_text_actived__color: white;
 $pagination_item_text_hovered__color: white;
-$pagination_item_background_actived__color: hsl(145, 63%, 49%);
+$pagination_item_background_actived__color: #18794e;
 $pagination_item_background_hovered__color: #777777;
 
 $page_view_thumb_mask_color: rgba(0, 0, 0, 0.5);
@@ -54,15 +54,15 @@ $page_view_loading_btn_color: rgba(255, 255, 255, 0.8);
 $page_view_loading_btn_hovered_color: hsl(145, 63%, 60%);
 $page_view_loading_btn_actived_color: hsl(145, 63%, 30%);
 
-$reader_view_location_color: hsl(145, 63%, 42%);
-$reader_view_full_screen_color: hsl(145, 63%, 42%);
+$reader_view_location_color: #18794e;
+$reader_view_full_screen_color: #18794e;
 $reader_view_full_screen_hovered_color: hsl(145, 63%, 60%);
 $reader_view_loading_color: rgba(255,255,255,0.1);
 
 $book_view_title_color: rgba(0, 0, 0, 0.8);
-$book_view_ehunter_tag_bg_color: hsl(145, 63%, 42%);
+$book_view_ehunter_tag_bg_color: #18794e;
 $book_view_page_bg: white;
-$book_view_ehunter_tag_bg: hsl(145, 63%, 42%);
+$book_view_ehunter_tag_bg: #18794e;
 $book_view_ehunter_tag_text_color: white;
 $book_view_end_page_text_color: rgba(0, 0, 0, 0.7);
 $book_view_pagination_bg: rgb(51, 51, 51);
@@ -85,7 +85,7 @@ $indicator_color: white;
 $thumb-width: 100px;
 $thumb_scroll_view_bg: #444444;
 $thumb-view-margin: 4px;
-$header-bg: #2ecc71;
+$header-bg: #18794e;
 $header-height: 40px;
 
 // dock layout

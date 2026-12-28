@@ -81,7 +81,9 @@ export function isCloudflareChallengeDocument(doc: Document = document): boolean
     } catch {
         // 跨域文档访问会抛，当作"不是验证页"处理，交给调用方的其他判据
     }
-    const headText = (doc.body?.innerText || '').slice(0, 1200)
+    // 用 textContent 而非 innerText：后者会强制同步布局（reflow），
+    // 启动阶段在大页面上代价明显；这里只做短语匹配，不需要渲染后的可见文本。
+    const headText = (doc.body?.textContent || '').slice(0, 1200)
     return CHALLENGE_TEXT_RE.test(headText)
 }
 

@@ -1,8 +1,8 @@
-import * as fflate from 'fflate'
 import type { AlbumService } from './AlbumService'
+import { createStoreZip, encodeUtf8 } from '../utils/zipStore'
 import { i18n } from '../store/i18n'
 import { getImageRetryStages } from './imageRetryPolicy'
-import { buildImageHeaders } from './ImageFetchService'
+import { buildImageHeaders, sniffImageType } from './ImageFetchService'
 import { isTestEnvironment } from '../utils/runtimeEnv'
 
 declare const __EHUNTER_VERSION__: string | undefined
@@ -56,7 +56,11 @@ export interface GalleryDownloadRunResult {
 
 interface ResolvedImage {
     pageNumber: number
-    blob: Blob
+    /**
+     * 图片原始字节。下载链路直接把它放进 zipFiles，避免「Blob → arrayBuffer() → Uint8Array」
+     * 的整页拷贝与 Blob 包装；GM 通道下它就是响应 ArrayBuffer 的视图，不额外复制。
+     */
+    data: Uint8Array
     extension: string
 }
 
@@ -99,7 +103,8 @@ function t(key: string, vars?: Record<string, string | number>): string {
         return text
     }
     for (const varKey of Object.keys(vars)) {
-        text = text.replace(new RegExp(`{{${varKey}}}`, 'g'), String(vars[varKey]))
+        // 占位符是固定字面量，split/join 等价于全局替换，且避免每次调用都新建正则
+        text = text.split(`{{${varKey}}}`).join(String(vars[varKey]))
     }
     return text
 }
@@ -150,12 +155,17 @@ function buildDownloadHeaders(url: string): Record<string, string> | undefined {
     return buildImageHeaders(url)
 }
 
-async function fetchBlobByGMXhr(url: string, timeoutMs = 30000): Promise<Blob> {
+interface FetchedImageBytes {
+    data: Uint8Array
+    mimeType: string
+}
+
+async function fetchImageBytesByGMXhr(url: string, timeoutMs = 30000): Promise<FetchedImageBytes> {
     const gmXhr = (globalThis as any).GM_xmlhttpRequest
     if (typeof gmXhr !== 'function') {
         throw new Error('GM_XHR_NOT_AVAILABLE')
     }
-    return await new Promise<Blob>((resolve, reject) => {
+    return await new Promise<FetchedImageBytes>((resolve, reject) => {
         gmXhr({
             method: 'GET',
             url,
@@ -167,7 +177,31 @@ async function fetchBlobByGMXhr(url: string, timeoutMs = 30000): Promise<Blob> {
                     reject(new Error(`GM_XHR_HTTP_${resp?.status || 'UNKNOWN'}`))
                     return
                 }
-                resolve(new Blob([resp.response]))
+                /*
+                 * 必须校验魔数。
+                 *
+                 * 图床在图片失效时常返回 200 + 一张 HTML 错误页，GM 拿到的仍是
+                 * 200 状态码和一堆字节。原来直接 `new Blob([...])` 包起来，
+                 * 这页 HTML 就被当成 .jpg 压进压缩包——整包里混几个打不开的文件，
+                 * 用户只会以为是图床的问题。阅读链路的 ImageFetchService 早就这么做了，
+                 * 下载链路一直漏着。认不出图片就按失败处理，交给重试/换源。
+                 */
+                const bytes = resp.response instanceof ArrayBuffer
+                    ? new Uint8Array(resp.response)
+                    : (ArrayBuffer.isView(resp.response)
+                        ? new Uint8Array(resp.response.buffer, resp.response.byteOffset, resp.response.byteLength)
+                        : null)
+                if (!bytes) {
+                    reject(new Error('GM_XHR_NOT_BINARY'))
+                    return
+                }
+                const type = sniffImageType(bytes)
+                if (!type) {
+                    reject(new Error('IMAGE_MAGIC_MISSING'))
+                    return
+                }
+                // 直接把响应字节交给打包链路，不再包一层 Blob（避免后续 arrayBuffer 再拷一次）
+                resolve({ data: bytes, mimeType: type })
             },
             onerror: () => reject(new Error('GM_XHR_ERROR')),
             ontimeout: () => reject(new Error('GM_XHR_TIMEOUT')),
@@ -201,13 +235,17 @@ async function resolveImageBlob(
                 if (typeof imgInfo.src === 'string' && imgInfo.src.startsWith('//')) {
                     imgInfo.src = `${window.location.protocol}${imgInfo.src}`
                 }
-                console.log('[GalleryDownloadService] image load begin', {
-                    pageIndex,
-                    pageNumber,
-                    mode: stage.mode,
-                    attempt,
-                    src: imgInfo.src,
-                })
+                // 逐页对象日志只在本地/测试环境输出：生产站点每页 3 条会持续构造对象、
+                // 占用控制台序列化与 GC，几百页下载时是纯负担；localhost 集成测试仍可看到。
+                if (isDevRuntimeForDownload()) {
+                    console.log('[GalleryDownloadService] image load begin', {
+                        pageIndex,
+                        pageNumber,
+                        mode: stage.mode,
+                        attempt,
+                        src: imgInfo.src,
+                    })
+                }
                 const beginAt = Date.now()
                 /*
                  * blob:/data: 只能用 fetch 读。
@@ -219,34 +257,47 @@ async function resolveImageBlob(
                  * 下载链路一直漏着，表现就是「能看不能下」。
                  */
                 const local = imgInfo.src.startsWith('blob:') || imgInfo.src.startsWith('data:')
-                const blob = local
-                    ? await (await fetch(imgInfo.src)).blob()
-                    : await fetchBlobByGMXhr(imgInfo.src, 30000)
+                let data: Uint8Array
+                let mimeType: string
+                if (local) {
+                    // 直接读成 ArrayBuffer：避免先 blob() 再 arrayBuffer() 的二次缓冲
+                    const response = await fetch(imgInfo.src)
+                    data = new Uint8Array(await response.arrayBuffer())
+                    mimeType = (response.headers.get('content-type') || '').split(';')[0].trim()
+                } else {
+                    const fetched = await fetchImageBytesByGMXhr(imgInfo.src, 30000)
+                    data = fetched.data
+                    mimeType = fetched.mimeType
+                }
                 const elapsed = Date.now() - beginAt
-                console.log('[GalleryDownloadService] image load done', {
-                    pageIndex,
-                    pageNumber,
-                    mode: stage.mode,
-                    attempt,
-                    src: imgInfo.src,
-                    blobSize: blob.size,
-                    blobType: blob.type,
-                    elapsedMs: elapsed,
-                })
+                if (isDevRuntimeForDownload()) {
+                    console.log('[GalleryDownloadService] image load done', {
+                        pageIndex,
+                        pageNumber,
+                        mode: stage.mode,
+                        attempt,
+                        src: imgInfo.src,
+                        blobSize: data.byteLength,
+                        blobType: mimeType,
+                        elapsedMs: elapsed,
+                    })
+                }
                 return {
                     pageNumber,
-                    blob,
-                    extension: inferExtension(imgInfo.src, blob.type),
+                    data,
+                    extension: inferExtension(imgInfo.src, mimeType),
                 }
             } catch (e) {
                 const reason = e instanceof Error ? e.message : String(e)
-                console.log('[GalleryDownloadService] image load failed', {
-                    pageIndex,
-                    pageNumber,
-                    mode: stage.mode,
-                    attempt,
-                    reason,
-                })
+                if (isDevRuntimeForDownload()) {
+                    console.log('[GalleryDownloadService] image load failed', {
+                        pageIndex,
+                        pageNumber,
+                        mode: stage.mode,
+                        attempt,
+                        reason,
+                    })
+                }
                 lastError = e
                 if (attempt < stage.attempts) {
                     await delay(350)
@@ -296,8 +347,15 @@ function downloadBlob(fileName: string, blob: Blob) {
     link.href = url
     link.download = fileName
     link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
+    try {
+        document.body.appendChild(link)
+        link.click()
+    } catch (e) {
+        // 同步异常时后面的 setTimeout 不会执行，必须立即回收 Blob URL
+        link.remove()
+        URL.revokeObjectURL(url)
+        throw e
+    }
     document.body.removeChild(link)
     console.log('[GalleryDownloadService] download trigger done (anchor click)', { fileName })
     window.setTimeout(() => URL.revokeObjectURL(url), 500)
@@ -375,22 +433,23 @@ export class GalleryDownloadService {
                 chunkIndex: currentChunkIndex,
             }
             const zipFiles: Record<string, Uint8Array> = {
-                'metadata.json': fflate.strToU8(`${JSON.stringify(chunkMeta, null, 2)}\n`),
+                'metadata.json': encodeUtf8(`${JSON.stringify(chunkMeta, null, 2)}\n`),
             }
 
-            const sortedChunkImages = [...chunkImages].sort((a, b) => a.pageNumber - b.pageNumber)
-            for (const image of sortedChunkImages) {
+            // 原地排序即可：chunkImages 是本 chunk 的局部数组，排序后不再需要原顺序，
+            // 省去一份 200 项的浅拷贝。zip 内条目顺序仍严格按页码升序。
+            chunkImages.sort((a, b) => a.pageNumber - b.pageNumber)
+            for (const image of chunkImages) {
                 try {
                     const stem = String(image.pageNumber).padStart(width, '0')
                     const fileName = `${stem}.${image.extension}`
-                    zipFiles[fileName] = new Uint8Array(await image.blob.arrayBuffer())
+                    // 直接引用已取到的字节，不再 arrayBuffer() 复制；createStoreZip 会自行读取
+                    zipFiles[fileName] = image.data
                 } catch (e) {
                     const reason = e instanceof Error ? e.message : String(e)
                     failures.push({ pageNumber: image.pageNumber, reason: `ZIP_PREP_FAILED:${reason}` })
                     currentChunkFailures.push(image.pageNumber)
                     currentChunkSuccessCount = Math.max(0, currentChunkSuccessCount - 1)
-                } finally {
-                    image.blob = new Blob()
                 }
             }
 
@@ -403,20 +462,24 @@ export class GalleryDownloadService {
                 failedPages: failures.length,
             })
 
-            console.log('[GalleryDownloadService] zip compress start', {
-                chunkIndex: currentChunkIndex,
-                totalChunks,
-                fileCount: sortedChunkImages.length,
-            })
-            const zipBytes = fflate.zipSync(zipFiles, { level: 0 })
-            const zipBytesCopy = new Uint8Array(zipBytes.length)
-            zipBytesCopy.set(zipBytes)
-            const zipBlob = new Blob([zipBytesCopy], { type: 'application/zip' })
-            console.log('[GalleryDownloadService] zip compress done', {
-                chunkIndex: currentChunkIndex,
-                totalChunks,
-                zipSize: zipBlob.size,
-            })
+            if (isDevRuntimeForDownload()) {
+                console.log('[GalleryDownloadService] zip compress start', {
+                    chunkIndex: currentChunkIndex,
+                    totalChunks,
+                    fileCount: chunkImages.length,
+                })
+            }
+            const zipBytes = createStoreZip(zipFiles)
+            // createStoreZip 返回的是长度精确的全新 Uint8Array，无需再整包复制一份；
+            // Blob 直接引用它（类型断言仅为兼容 TS 5.9 的 Uint8Array 泛型，不复制字节）。
+            const zipBlob = new Blob([zipBytes as unknown as BlobPart], { type: 'application/zip' })
+            if (isDevRuntimeForDownload()) {
+                console.log('[GalleryDownloadService] zip compress done', {
+                    chunkIndex: currentChunkIndex,
+                    totalChunks,
+                    zipSize: zipBlob.size,
+                })
+            }
             this.assertNotAborted(options.taskId)
             const zipFileName = totalChunks > 1
                 ? `${fileBaseName}_part-${String(currentChunkIndex).padStart(2, '0')}-of-${String(totalChunks).padStart(2, '0')}.zip`
@@ -455,15 +518,10 @@ export class GalleryDownloadService {
                     if (!pageNumber) {
                         return
                     }
-                    options.onStatus({
-                        phase: 'fetching',
-                        severity: 'info',
-                        message: t('downloadFetching', { current: pageNumber, total: totalPages }),
-                        processedPages,
-                        totalPages,
-                        failedPages: failures.length,
-                    })
-
+                    // 不再在“开始抓取”时单独发一次状态事件：3 个 worker 并发时这些事件
+                    // 只反映瞬时页码，且每页 2 次 onStatus 会让 store 重复做响应式更新。
+                    // 每页落定（成功或失败）后统一发一次进度事件，processedPages 单调递增，
+                    // 终态/压缩/失败等阶段事件保持不变。
                     const pageIndex = pageNumber - 1
                     try {
                         const resolved = await resolveImageBlob(
@@ -476,9 +534,21 @@ export class GalleryDownloadService {
                         chunkImages.push(resolved)
                         currentChunkSuccessCount += 1
                     } catch (e) {
+                        // 取消后本 worker 可能仍在 await 图片；结算时若任务已取消，直接抛
+                        // DOWNLOAD_ABORTED 退出：不能再记失败、更不能发 fetching 进度事件。
+                        // run() 已因首个 worker 的取消而 reject，迟到的 onStatus 会把调用方
+                        // 刚写入的终态通知覆盖回「下载中」，导致已取消任务的通知复活。
+                        if (this.abortedTaskSet.has(options.taskId)) {
+                            throw new Error('DOWNLOAD_ABORTED')
+                        }
                         const reason = e instanceof Error ? e.message : String(e)
                         failures.push({ pageNumber, reason })
                         currentChunkFailures.push(pageNumber)
+                    }
+
+                    // 发进度事件前再确认一次取消状态，避免取消信号在结算间隙到达时仍上报。
+                    if (this.abortedTaskSet.has(options.taskId)) {
+                        return
                     }
 
                     processedPages += 1

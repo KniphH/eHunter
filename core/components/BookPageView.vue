@@ -19,8 +19,7 @@
 
 <script lang="ts" setup>
 import PageView from './PageView.vue'
-import {store} from '../store/app'
-import { storeAction } from '../store/app'
+import { store, storeAction } from '../store/app'
 const props = defineProps<{
     index: number,
     active: boolean,
@@ -37,10 +36,13 @@ function onToggleOddEven() {
 
 .book-page-view {
     position: relative;
-    transition: all 0.3s ease;
+    transition: opacity 0.3s ease, transform 0.3s ease;
     user-select: none;
     width: 100%;
     height: 100%;
+    /* 与全局 .ehunter-app div 的默认 flex 行布局保持一致，显式声明方向 */
+    display: flex;
+    flex-direction: row;
 
     >.page {
         background: $book_view_page_bg;

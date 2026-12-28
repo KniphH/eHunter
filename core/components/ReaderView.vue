@@ -52,7 +52,7 @@
             type="button">
             <FullScreenIcon />
         </button>
-        <div class="progress">{{ `${store.curViewIndex + 1} / ${store.pageCount}` }}</div>
+        <div class="progress" role="status" aria-live="polite" aria-atomic="true">{{ `${store.curViewIndex + 1} / ${store.pageCount}` }}</div>
     </div>
     <ThumbExpandDialog @select-page="onThumbExpandSelectPage" />
     <InstructionDialog />
@@ -70,6 +70,7 @@ import DockWorkspace from './layout/DockWorkspace.vue'
 import FullScreenIcon from '../assets/svg/full_screen.svg?component'
 import { i18n } from '../store/i18n'
 import { store, storeAction } from '../store/app'
+import { EHUNTER_HOST_ID } from '../store/shadow'
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import type { GestureStartPayload } from '../utils/layoutGesture'
 
@@ -101,6 +102,22 @@ function syncFullscreenState() {
     isFullscreen.value = !!(doc.fullscreenElement || doc.webkitFullscreenElement || doc.mozFullScreenElement)
 }
 
+/**
+ * 取阅读器浮层元素。
+ *
+ * 就是宿主里那个 `#ehunter-app`（position: fixed、宽高 100%、top 带过渡）——
+ * 只有它设 `top` 才能把整个阅读器推上去。shadow 内的根节点 `.ehunter-app`
+ * 只是 `display: flex; height: 100%`，没有定位，设 top 是无效的。
+ *
+ * 原来这里写 `document.querySelector('#ehunter-app .ehunter-container')`，两个错：
+ *   1. 插件在 Shadow DOM 里，`document` 的查询穿不过边界，也不支持后代穿透 → 恒 null；
+ *   2. `.ehunter-container` 这个 class 只有测试页 core/TestApp.vue 才有，
+ *      生产环境的根节点叫 `.ehunter-app`。
+ */
+function findReaderContainer(): HTMLElement | null {
+    return document.getElementById(EHUNTER_HOST_ID) as HTMLElement | null
+}
+
 function closeReader() {
     const win = window as Window & {
         __EHUNTER_UI__?: { close: () => void }
@@ -111,7 +128,7 @@ function closeReader() {
         return
     }
 
-    const container = document.querySelector('#ehunter-app .ehunter-container') as HTMLElement | null
+    const container = findReaderContainer()
     if (container) {
         container.style.top = '-100%'
         document.body.style.overflow = ''
@@ -142,8 +159,16 @@ function toggleFullscreen() {
         return
     }
 
-    const elem = document.querySelector('.ehunter-container') as FullscreenTarget | null
-    const target: FullscreenTarget = elem || (document.documentElement as FullscreenTarget)
+    /*
+     * 全屏目标固定用 documentElement。
+     *
+     * 这里原本写 `document.querySelector('.ehunter-container')`，但容器在 Shadow DOM 里，
+     * 文档级查询恒为 null，实际一直在走 documentElement 兜底 —— 也就是说
+     * 这一行从来没有按作者的本意执行过。与其留一条永远不生效的查询，
+     * 不如显式写清楚。换元素全屏也不是纯收益：iOS Safari 对元素全屏支持很差，
+     * 而整页全屏在各端表现一致。
+     */
+    const target: FullscreenTarget = document.documentElement as FullscreenTarget
 
     if (target.requestFullscreen) {
         target.requestFullscreen()
@@ -225,6 +250,22 @@ const hoverThumb = ref(false)
  */
 let topHotZonePx = 96
 let topBarObserver: ResizeObserver | null = null
+/**
+ * 视口尺寸缓存。
+ *
+ * pointermove 每帧都读 window.innerWidth/innerHeight 没有必要，
+ * 只在 resize 时刷新；热区判定用缓存值即可。
+ */
+let viewportW = window.innerWidth
+let viewportH = window.innerHeight
+/**
+ * pointermove 合并到 rAF：一帧内可能来几十次事件（高刷屏 / 合成事件），
+ * 只保留最后一个坐标，在帧回调里做一次热区判定与状态写入。
+ */
+let pointerFrameId: number | null = null
+let latestPointer: { x: number, y: number } | null = null
+/** 顶栏高度测量同样合并到 rAF，避免拖拽窗口时 resize 事件风暴反复读布局 */
+let measureFrameId: number | null = null
 
 /*
  * 必须用模板 ref 拿顶栏容器，不能用 document.querySelector。
@@ -256,6 +297,27 @@ function measureTopHotZone(): void {
 }
 
 /**
+ * 合并同一帧内的多次测量请求（resize 风暴 / ResizeObserver 回调），
+ * 每帧最多读一次布局。
+ */
+function scheduleMeasureTopHotZone(): void {
+    if (measureFrameId !== null) {
+        return
+    }
+    measureFrameId = requestAnimationFrame(() => {
+        measureFrameId = null
+        measureTopHotZone()
+    })
+}
+
+/** resize 时先刷新视口缓存，再合并测量顶栏热区 */
+function handleWindowResize(): void {
+    viewportW = window.innerWidth
+    viewportH = window.innerHeight
+    scheduleMeasureTopHotZone()
+}
+
+/**
  * 顶栏当前实际的下边界，**含展开中的下拉面板**。
  *
  * 下拉面板（.popover）绝对定位在按钮下方、top: 100%，必然会伸到热区以下。
@@ -282,29 +344,63 @@ function topHotBottom(): number {
     return bottom
 }
 
-function handlePointerMove(e: PointerEvent): void {
-    if (!pointerMode.value) {
+/**
+ * 帧回调：用本帧最后一个坐标做一次热区判定与状态写入。
+ * 高频 pointermove 事件只负责存坐标 + 调度，不直接读布局 / 写响应式状态。
+ */
+function flushPointerMove(): void {
+    pointerFrameId = null
+    const point = latestPointer
+    latestPointer = null
+    if (!point || !pointerMode.value) {
         return
     }
-    const w = window.innerWidth
-    const h = window.innerHeight
+    const w = viewportW
+    const h = viewportH
     // 顶栏热区：按顶栏实测高度（会换行），不是固定的一条边
-    let inTop = e.clientY <= topHotZonePx
+    let inTop = point.y <= topHotZonePx
     /*
      * 只在顶栏已经显示时才往下延伸到下拉面板。
      * 否则面板虽然不可见（opacity:0）却仍有布局尺寸，会在页面中部
      * 凭空多出一块"隐形热区"，鼠标路过就把顶栏拉出来。
+     *
+     * topHotBottom() 内部会 querySelectorAll + getBoundingClientRect，
+     * 现在每帧最多调用一次（rAF 合并），而不是每个 pointermove 事件都调。
      */
-    if (!inTop && hoverTop.value && e.clientY <= topHotBottom()) {
+    if (!inTop && hoverTop.value && point.y <= topHotBottom()) {
         inTop = true
     }
-    hoverTop.value = inTop
-    hoverBottom.value = e.clientX >= w - 220 && e.clientY >= h - 130
+    if (hoverTop.value !== inTop) {
+        hoverTop.value = inTop
+    }
+    const inBottom = point.x >= w - 220 && point.y >= h - 130
+    if (hoverBottom.value !== inBottom) {
+        hoverBottom.value = inBottom
+    }
     // 页目录（缩略图栏）在底部，热区给宽一点：整条底边都算
-    hoverThumb.value = e.clientY >= h - 150
+    const inThumb = point.y >= h - 150
+    if (hoverThumb.value !== inThumb) {
+        hoverThumb.value = inThumb
+    }
+}
+
+function handlePointerMove(e: PointerEvent): void {
+    if (!pointerMode.value) {
+        return
+    }
+    latestPointer = { x: e.clientX, y: e.clientY }
+    if (pointerFrameId === null) {
+        pointerFrameId = requestAnimationFrame(flushPointerMove)
+    }
 }
 
 function handlePointerLeave(): void {
+    // 离开窗口时取消尚未执行的帧，避免用旧坐标把 hover 状态又写回去
+    if (pointerFrameId !== null) {
+        cancelAnimationFrame(pointerFrameId)
+        pointerFrameId = null
+    }
+    latestPointer = null
     hoverTop.value = false
     hoverBottom.value = false
     hoverThumb.value = false
@@ -324,7 +420,7 @@ function bindTopBarObserver(layer: HTMLElement | null): void {
     }
     if (typeof ResizeObserver !== 'undefined') {
         if (!topBarObserver) {
-            topBarObserver = new ResizeObserver(() => measureTopHotZone())
+            topBarObserver = new ResizeObserver(() => scheduleMeasureTopHotZone())
         }
         const nav = layer.querySelector('.top-bar') as HTMLElement | null
         if (nav) {
@@ -353,7 +449,7 @@ onMounted(() => {
      * 两个都观察，宽度变化 / 换行 / 顶栏显隐任一发生都会重算。
      */
     bindTopBarObserver(topBarLayerRef.value)
-    window.addEventListener('resize', measureTopHotZone)
+    window.addEventListener('resize', handleWindowResize)
     window.addEventListener('pointermove', handlePointerMove, { passive: true })
     document.addEventListener('pointerleave', handlePointerLeave)
     syncFullscreenState()
@@ -381,7 +477,16 @@ watch(isFullscreen, (full) => {
 onUnmounted(() => {
     topBarObserver?.disconnect()
     topBarObserver = null
-    window.removeEventListener('resize', measureTopHotZone)
+    if (pointerFrameId !== null) {
+        cancelAnimationFrame(pointerFrameId)
+        pointerFrameId = null
+    }
+    if (measureFrameId !== null) {
+        cancelAnimationFrame(measureFrameId)
+        measureFrameId = null
+    }
+    latestPointer = null
+    window.removeEventListener('resize', handleWindowResize)
     window.removeEventListener('pointermove', handlePointerMove)
     document.removeEventListener('pointerleave', handlePointerLeave)
     document.removeEventListener('fullscreenchange', syncFullscreenState)
@@ -501,7 +606,7 @@ div {
          * 不参与任何容器的尺寸计算，图片位置自然不动。
          */
         position: fixed !important;
-        top: 0;
+        top: var(--eh-safe-top, 0px);
         left: 0;
         right: 0;
         width: 100%;
@@ -523,7 +628,7 @@ div {
         right: 2vh;
         z-index: 10000;
         opacity: 0.5;
-        transition: all 0.2s ease;
+        transition: opacity 0.2s ease;
         &:hover {
             opacity: 1;
         }
@@ -556,21 +661,21 @@ div {
      * 这里和全屏按钮一样，把关键属性全部钉死。
      */
     > .status-pannel {
-        z-index: 10000 !important;
+        z-index: var(--eh-z-sticky, 100) !important;
         position: absolute !important;
-        bottom: 0 !important;
-        right: 0 !important;
+        bottom: calc(var(--eh-safe-bottom, 0px) + 2px) !important;
+        right: calc(var(--eh-safe-right, 0px) + 2px) !important;
         display: flex !important;
         flex-direction: row !important;
         align-items: center !important;
-        opacity: 0.5 !important;
-        background-color: black !important;
+        opacity: 0.8 !important;
+        background-color: rgba(0, 0, 0, 0.78) !important;
         background-image: none !important;
-        padding: 3px 5px !important;
+        padding: 3px 6px !important;
         margin: 0 !important;
-        gap: 3px !important;
+        gap: 4px !important;
         border: 0 !important;
-        border-radius: 0 !important;
+        border-radius: 999px !important;
         box-shadow: none !important;
         width: auto !important;
         height: auto !important;
@@ -584,13 +689,13 @@ div {
             display: flex !important;
             flex-direction: row !important;
             align-items: center !important;
-            font-size: 11px !important;
-            line-height: 11px !important;
+            font-size: 12px !important;
+            line-height: 12px !important;
             color: white !important;
             margin: 0 !important;
-            padding: 0 !important;
+            padding: 0 2px !important;
             background: transparent !important;
-            font-weight: normal !important;
+            font-weight: 500 !important;
             letter-spacing: normal !important;
             white-space: nowrap !important;
         }
@@ -601,38 +706,44 @@ div {
          * 这里把可能被覆盖的属性全部显式钉死。
          */
         > .full-screen {
+            position: relative;
             display: flex !important;
             flex-direction: row;
             align-items: center;
             justify-content: center;
             box-sizing: content-box !important;
             border: 0 !important;
-            border-radius: 0 !important;
+            border-radius: 50% !important;
             background: transparent !important;
             padding: 0 !important;
-            margin: 0 0 0 5px !important;
+            margin: 0 0 0 2px !important;
             min-width: 0 !important;
             min-height: 0 !important;
-            width: 12px !important;
-            height: 12px !important;
+            width: 24px !important;
+            height: 24px !important;
             font: inherit !important;
             line-height: 1 !important;
             text-transform: none !important;
             appearance: none !important;
             -webkit-appearance: none !important;
             box-shadow: none !important;
-            outline: none !important;
             cursor: pointer;
             color: white;
             transition: color 0.2s ease;
+            /* 视觉 24px，点击热区 44×44 */
+            &::before {
+                content: '';
+                position: absolute;
+                inset: -10px;
+            }
             &:hover {
-                color: $accent_color;
+                color: #7ee2aa;
             }
             > svg {
                 display: block !important;
                 fill: currentColor;
-                width: 12px !important;
-                height: 12px !important;
+                width: 14px !important;
+                height: 14px !important;
             }
         }
     }

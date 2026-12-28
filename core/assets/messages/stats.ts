@@ -75,6 +75,11 @@ export const stats: Record<string, { cn: string, en: string, jp: string }> = {
       en: 'Not yet',
       jp: '未着手'
     },
+    statsDegradedPages: {
+      cn: '缩略图占位',
+      en: 'Thumbnail placeholder',
+      jp: 'サムネイル表示中'
+    },
     statsAvgLoadMs: {
       cn: '平均耗时',
       en: 'Avg load',
@@ -119,6 +124,31 @@ export const stats: Record<string, { cn: string, en: string, jp: string }> = {
       cn: '暂无数据',
       en: 'No data',
       jp: 'データなし'
+    },
+    statsPageTitle: {
+      cn: '第 {n} 页',
+      en: 'Page {n}',
+      jp: '{n} ページ'
+    },
+    statsLastEvicted: {
+      cn: '最近淘汰',
+      en: 'Last evicted',
+      jp: '最近の追い出し'
+    },
+    statsLastEvictedPage: {
+      cn: '第 {n} 页',
+      en: 'Page {n}',
+      jp: '{n} ページ'
+    },
+    statsLocalCopy: {
+      cn: '本地副本',
+      en: 'Local copy',
+      jp: 'ローカルコピー'
+    },
+    statsLastFailed: {
+      cn: '最近失败',
+      en: 'Last failure',
+      jp: '最近の失敗'
     },
     statsPageIndex: {
       cn: '页码',
@@ -175,6 +205,11 @@ export const stats: Record<string, { cn: string, en: string, jp: string }> = {
       en: 'Loaded',
       jp: '読込済'
     },
+    statsStatusDegraded: {
+      cn: '缩略图占位（后台重试中）',
+      en: 'Thumbnail placeholder (retrying)',
+      jp: 'サムネイル表示中（再試行中）'
+    },
     statsRunning: {
       cn: '进行中',
       en: 'running',
@@ -199,16 +234,6 @@ export const stats: Record<string, { cn: string, en: string, jp: string }> = {
       cn: '取址耗时',
       en: 'Resolve time',
       jp: '取得時間'
-    },
-    statsDisplaySize: {
-      cn: '显示尺寸',
-      en: 'Display size',
-      jp: '表示サイズ'
-    },
-    statsSuperResLine: {
-      cn: '超分结果',
-      en: 'Upscaled',
-      jp: '超解像結果'
     },
     statsSuperResSlow: {
       cn: '超分时间过长',
@@ -354,6 +379,11 @@ export const stats: Record<string, { cn: string, en: string, jp: string }> = {
       cn: 'pass',
       en: 'passes',
       jp: 'pass'
+    },
+    statsSkippedPasses: {
+      cn: '已跳过',
+      en: 'skipped',
+      jp: 'スキップ'
     },
     statsVersion: {
       cn: '版本',

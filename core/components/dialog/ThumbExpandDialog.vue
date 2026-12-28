@@ -2,8 +2,8 @@
     <teleport :to="teleportTarget">
         <transition name="slow-opacity-fade" appear>
             <div v-if="store.showThumbExpandDialog" class="thumb-expand-modal" @click.self="onClose">
-                <section class="panel" @click.stop>
-                    <button class="close-btn" type="button" :aria-label="i18n.cancel" @click="onClose">×</button>
+                <section ref="panelRef" class="panel" role="dialog" aria-modal="true" :aria-label="i18n.quickPreview" @click.stop>
+                    <button class="close-btn" type="button" :aria-label="i18n.close" @click="onClose">×</button>
                     <div ref="gridWrapRef" class="grid-wrap" :class="{ distributed: shouldDistributeItems }">
                         <button
                             v-for="item in segmentItems"
@@ -11,6 +11,8 @@
                             type="button"
                             class="thumb-item"
                             :class="{ active: item.pageNumber - 1 === store.curViewIndex }"
+                            :aria-label="i18n.paginationPageLabel.replace('{n}', String(item.pageNumber))"
+                            :aria-current="item.pageNumber - 1 === store.curViewIndex ? 'page' : undefined"
                             @click="onSelectPage(item.pageNumber)">
                             <div class="thumb-frame" :class="{ error: item.renderState === 'error' }">
                                 <ThumbView :thumb-info="item.thumbInfo" :fallback-text="i18n.loadingFailed" />
@@ -44,6 +46,9 @@ import {
 } from '../../model/thumbExpand'
 import Pagination from '../widget/Pagination.vue'
 import ThumbView from '../ThumbView.vue'
+import { useModal } from '../composables/useModal'
+
+const panelRef = ref<HTMLElement | null>(null)
 
 const segmentCount = computed(() => {
     return getThumbExpandSegmentCount(store.pageCount)
@@ -137,6 +142,13 @@ function onSegmentChange(next: number) {
 function onSelectPage(pageNumber: number) {
     emit('select-page', pageNumber)
 }
+
+useModal({
+    isOpen: () => store.showThumbExpandDialog,
+    root: () => panelRef.value,
+    onEscape: onClose,
+    initialFocus: () => panelRef.value?.querySelector<HTMLElement>('.close-btn') || null,
+})
 </script>
 
 <style lang="scss" scoped>
@@ -162,6 +174,7 @@ function onSelectPage(pageNumber: number) {
         position: relative;
         width: min(1200px, 100%);
         max-height: min(90vh, 900px);
+        max-height: min(90dvh, 900px);
         min-height: min(80vh, 760px);
         border-radius: 20px;
 
@@ -182,23 +195,23 @@ function onSelectPage(pageNumber: number) {
 
         > .close-btn {
             position: absolute;
-            right: 14px;
-            top: 12px;
+            right: 10px;
+            top: 8px;
             z-index: 2;
-            width: 36px;
-            height: 36px;
+            width: 44px;
+            height: 44px;
             border-radius: 50%;
             border: none;
             color: #4a6fa5;
             background: rgba(255, 255, 255, 0.9);
             cursor: pointer;
-            font-size: 20px;
+            font-size: 22px;
             line-height: 1;
             display: flex;
             flex-direction: row;
             align-items: center;
             justify-content: center;
-            transition: all 0.24s cubic-bezier(0.4, 0, 0.2, 1);
+            transition: background-color 0.24s ease, color 0.24s ease, transform 0.24s ease, box-shadow 0.24s ease;
             box-shadow: 0 2px 8px rgba(26, 45, 78, 0.12);
 
             &:hover {
@@ -217,7 +230,9 @@ function onSelectPage(pageNumber: number) {
             flex: 1;
             min-height: 0;
             overflow: auto;
-            padding: 48px 16px 12px;
+            overscroll-behavior: contain;
+            -webkit-overflow-scrolling: touch;
+            padding: 56px 16px 12px;
             display: grid;
             // 使用 auto-fit 自动适应容器宽度，固定每个 item 的最小和最大宽度
             grid-template-columns: repeat(auto-fit, minmax(120px, 120px));
@@ -252,22 +267,22 @@ function onSelectPage(pageNumber: number) {
                 padding: 8px;
                 gap: 8px;
                 cursor: pointer;
-                transition: all 0.26s cubic-bezier(0.4, 0, 0.2, 1);
+                transition: transform 0.26s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.26s ease, box-shadow 0.26s ease, background-color 0.26s ease;
 
                 &:hover {
                     transform: translateY(-2px);
-                    border-color: hsl(145, 63%, 49%);
-                    box-shadow: 
-                        0 10px 24px hsla(145, 63%, 49%, 0.15),
-                        0 4px 12px hsla(145, 63%, 49%, 0.1);
+                    border-color: #18794e;
+                    box-shadow:
+                        0 10px 24px rgba(24, 121, 78, 0.15),
+                        0 4px 12px rgba(24, 121, 78, 0.1);
                     background: linear-gradient(135deg, rgba(255, 255, 255, 1) 0%, rgba(248, 255, 252, 0.98) 100%);
                 }
 
                 &.active {
-                    border-color: hsl(145, 63%, 49%);
-                    box-shadow: 
-                        0 8px 20px hsla(145, 63%, 49%, 0.2),
-                        0 0 0 2px hsla(145, 63%, 49%, 0.15);
+                    border-color: #18794e;
+                    box-shadow:
+                        0 8px 20px rgba(24, 121, 78, 0.2),
+                        0 0 0 2px rgba(24, 121, 78, 0.15);
                     background: linear-gradient(135deg, rgba(240, 255, 248, 0.98) 0%, rgba(235, 252, 245, 0.96) 100%);
                 }
 
@@ -308,7 +323,7 @@ function onSelectPage(pageNumber: number) {
                     font-weight: 600;
                     color: #2b4f86;
                     background: linear-gradient(135deg, rgba(220, 233, 255, 0.6) 0%, rgba(230, 240, 255, 0.5) 100%);
-                    transition: all 0.22s ease;
+                    transition: background-color 0.22s ease, color 0.22s ease, font-weight 0.22s ease;
                 }
 
                 &:hover > .page-label {
@@ -354,18 +369,21 @@ function onSelectPage(pageNumber: number) {
 
 @media only screen and (max-width: 767px) {
     .thumb-expand-modal {
-        padding: 0;
+        padding: var(--eh-safe-top, 0px) var(--eh-safe-right, 0px) var(--eh-safe-bottom, 0px) var(--eh-safe-left, 0px);
+        height: 100dvh;
+        overscroll-behavior: contain;
 
         > .panel {
             width: 100%;
             height: 100%;
-            max-height: none;
-            min-height: 100%;
+            max-height: 100%;
+            min-height: 0;
             border-radius: 0;
 
             > .grid-wrap {
-                padding: 44px 0 10px;
+                padding: 56px 12px 10px;
                 gap: 10px;
+                grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
 
                 > .thumb-item {
                     height: 196px;
@@ -373,10 +391,14 @@ function onSelectPage(pageNumber: number) {
                     gap: 7px;
 
                     > .page-label {
-                        height: 22px;
-                        font-size: 11px;
+                        height: 24px;
+                        font-size: 12px;
                     }
                 }
+            }
+
+            > .pager-row {
+                padding: 10px 12px;
             }
         }
     }

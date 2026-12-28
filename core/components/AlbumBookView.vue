@@ -27,11 +27,6 @@
                 :page-sum="store.pageCount"
                 @change="onChangePage" />
         </transition>
-        <div class="action-panel">
-            <div class="next"></div>
-            <div class="setting"></div>
-            <div class="pre"></div>
-        </div>
     </section>
 </template>
 
@@ -355,7 +350,7 @@ function onClickBg(e: MouseEvent) {
         border-radius: 3px;
         opacity: 0.5;
         box-shadow: 1px 1px 5px 1px rgba(0, 0, 0, 0.1);
-        transition: all 0.3s ease;
+        transition: opacity 0.3s ease;
         /*
          * 必须低于所有弹窗（设置 10020 / 缩略图总览 10024 / 确认框 10030），
          * 又不能低于书页内容和操作层（10000）。
@@ -370,50 +365,6 @@ function onClickBg(e: MouseEvent) {
         &:hover {
             opacity: 1;
         }
-    }
-}
-
-.action-panel {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    z-index: 10000;
-    opacity: 0.5;
-    display: none;
-    background-color: black;
-    pointer-events: none;
-
-    .next {
-        position: absolute;
-        left: 0;
-        right: 0;
-        height: 30%;
-        bottom: 0;
-        background-color: red;
-        pointer-events: none;
-
-    }
-    .pre {
-        position: absolute;
-        left: 0;
-        right: 0;
-        height: 30%;
-        top: 0;
-        background-color: green;
-        pointer-events: none;
-
-    }
-    .setting {
-        position: absolute;
-        left: 0;
-        right: 0;
-        height: 40%;
-        top: 50%;
-        transform: translateY(-50%);
-        background-color: purple;
-        pointer-events: none;
     }
 }
 

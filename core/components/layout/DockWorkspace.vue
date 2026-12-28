@@ -5,7 +5,12 @@
       thumbSizePx（实测 200px），整块内容被推向右——表现就是「窗口越宽、
       画面越偏右」，而窗口化到某个宽度以下看起来又正常。
     -->
-    <div v-show="(thumbSlot === 'left' || thumbSlot === 'right') && showThumb" class="thumb-panel side" :class="{ collapsed: !showThumb }" :style="sideThumbStyle">
+    <!--
+      同一份 thumb slot 只渲染当前停靠的一侧：side/bottom 两个 thumb-panel 原来都用
+      v-show，导致 ThumbScrollView 与整卷缩略图被完整挂载两份（隐藏那份纯属浪费）。
+      这里用 v-if 只保留当前 slot，面板内的 v-show 仍负责折叠/展开动画。
+    -->
+    <div v-if="thumbSlot === 'left' || thumbSlot === 'right'" v-show="showThumb" class="thumb-panel side" :class="{ collapsed: !showThumb }" :style="sideThumbStyle">
       <slot name="thumb"></slot>
     </div>
 
@@ -13,7 +18,10 @@
       v-show="showThumb && (thumbSlot === 'left' || thumbSlot === 'right')"
       orientation="vertical"
       :long-press-ms="longPressMs"
+      :aria-label="i18n.resizePanelHint"
+      :aria-value-now="thumbSizePx"
       @resize-start="startResize"
+      @resize-step="onResizeStep"
       @hover-change="(val) => (isResizeHover = val)"
     />
 
@@ -25,11 +33,14 @@
       v-show="showThumb && thumbSlot === 'bottom'"
       orientation="horizontal"
       :long-press-ms="longPressMs"
+      :aria-label="i18n.resizePanelHint"
+      :aria-value-now="thumbSizePx"
       @resize-start="startResize"
+      @resize-step="onResizeStep"
       @hover-change="(val) => (isResizeHover = val)"
     />
 
-    <div v-show="thumbSlot === 'bottom'" class="thumb-panel bottom" :class="{ collapsed: !showThumb }" :style="bottomThumbStyle">
+    <div v-if="thumbSlot === 'bottom'" v-show="showThumb" class="thumb-panel bottom" :class="{ collapsed: !showThumb }" :style="bottomThumbStyle">
       <slot name="thumb"></slot>
     </div>
 
@@ -208,6 +219,13 @@ function onResizeMove(event: PointerEvent) {
     emit('request-resize', next)
 }
 
+function onResizeStep(delta: number) {
+    const next = Math.max(60, Math.min(520, Math.round(props.thumbSizePx + delta)))
+    if (next !== props.thumbSizePx) {
+        emit('request-resize', next)
+    }
+}
+
 function onResizeEnd() {
     isResizing.value = false
     document.body.style.userSelect = ''
@@ -305,7 +323,7 @@ defineExpose({
     align-items: center;
     justify-content: center;
     display: flex;
-    transition: all 0.16s ease;
+    transition: opacity 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
     &.left {
       top: 8px;
       left: 8px;

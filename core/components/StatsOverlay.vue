@@ -3,14 +3,18 @@
     v-if="stats.visible"
     ref="panelRef"
     class="ehunter-stats"
+    role="dialog"
+    aria-modal="false"
+    :aria-label="i18n.statsTitle"
     :style="panelStyle"
+    tabindex="-1"
     @contextmenu.prevent>
     <header class="ehunter-stats-bar" @pointerdown="onDragStart">
         <span class="ehunter-stats-title">{{ i18n.statsTitle }}</span>
         <span class="ehunter-stats-actions">
             <button type="button" @click.stop="copyReport">{{ i18n.statsCopy }}</button>
             <button type="button" @click.stop="resetStats">{{ i18n.statsReset }}</button>
-            <button type="button" class="close" :title="i18n.statsClose" @click.stop="closeStats">×</button>
+            <button type="button" class="close" :title="i18n.statsClose" :aria-label="i18n.close" @click.stop="closeStats">×</button>
         </span>
     </header>
 
@@ -25,7 +29,13 @@
 
         <section class="ehunter-stats-section">
             <h6 class="ehunter-stats-head">{{ i18n.statsSectionAlbum }}</h6>
-            <div class="ehunter-stats-progress">
+            <div
+                class="ehunter-stats-progress"
+                role="progressbar"
+                :aria-label="i18n.statsSectionAlbum"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                :aria-valuenow="progressValue">
                 <span class="ehunter-stats-progress-fill" :style="{ width: progressPercent }"></span>
             </div>
             <div class="ehunter-stats-row" v-for="row in albumRows" :key="row.key">
@@ -72,7 +82,7 @@
                     :key="item.index"
                     class="ehunter-stats-cell"
                     :class="item.state"
-                    :title="`第 ${item.index + 1} 页`">{{ item.index + 1 }}</span>
+                    :title="i18n.statsPageTitle.replace('{n}', String(item.index + 1))">{{ item.index + 1 }}</span>
             </div>
         </section>
 
@@ -93,7 +103,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { store } from '../store/app'
 import { i18n } from '../store/i18n'
 import { getOutputEncode, superResolutionService } from '../service/SuperResolutionService'
@@ -127,6 +137,7 @@ const STAT_STATUS_KEY: Record<number, string> = {
     1: 'statsStatusLoading',
     2: 'statsStatusError',
     3: 'statsStatusLoaded',
+    4: 'statsStatusDegraded',
 }
 
 const KIND_KEY: Record<string, string> = {
@@ -195,7 +206,7 @@ const pageRows = computed(() => {
     rows.push({
         key: t('statsStatus'),
         value: `${t(STAT_STATUS_KEY[page.status] || 'statsStatusWaiting')}${flags.length ? ` · ${flags.join(' · ')}` : ''}`,
-        warn: page.status === 2,
+        warn: page.status === 2 || page.status === 4,
     })
     rows.push({
         key: t('statsSession'),
@@ -243,6 +254,14 @@ const progressPercent = computed(() => {
     return `${Math.min(100, Math.round((totals.loaded / totals.total) * 100))}%`
 })
 
+const progressValue = computed(() => {
+    const totals = albumTotals.value
+    if (!totals.total) {
+        return 0
+    }
+    return Math.min(100, Math.round((totals.loaded / totals.total) * 100))
+})
+
 const albumRows = computed(() => {
     const totals = albumTotals.value
     const percent = totals.total ? Math.round((totals.loaded / totals.total) * 100) : 0
@@ -252,6 +271,13 @@ const albumRows = computed(() => {
         { key: t('statsFailedPages'), value: `${totals.failed}`, warn: totals.failed > 0 },
         { key: t('statsPendingPages'), value: `${totals.untouched}` },
     ]
+    if (totals.degraded > 0) {
+        rows.push({
+            key: t('statsDegradedPages'),
+            value: `${totals.degraded}`,
+            warn: true,
+        })
+    }
     if (totals.loaded) {
         rows.push({ key: t('statsAvgLoadMs'), value: totals.avgLoadMs ? formatMs(totals.avgLoadMs) : '—' })
     }
@@ -387,19 +413,19 @@ const superRows = computed(() => {
             + (counters.queued ? ` · ${t('statsQueued')} ${counters.queued}` : ''),
     })
     if (store.lastEvictedPage > 0) {
-        rows.push({ key: '最近淘汰', value: `第 ${store.lastEvictedPage} 页` })
+        rows.push({ key: i18n.value.statsLastEvicted, value: i18n.value.statsLastEvictedPage.replace('{n}', String(store.lastEvictedPage)) })
     }
     const withBlob = store.imgPageInfos.filter(info => info.localBlobSrc).length
     if (store.superResEnabled) {
         rows.push({
-            key: '本地副本',
+            key: i18n.value.statsLocalCopy,
             value: `${withBlob} / ${store.imgPageInfos.length}`,
         })
     }
     if (superResolutionService.lastFailure) {
         // 直接摊在浮层上：用户不该为了看一个错误去开控制台
         rows.push({
-            key: '最近失败',
+            key: i18n.value.statsLastFailed,
             value: superResolutionService.lastFailure.slice(0, 90),
         })
     }
@@ -407,7 +433,8 @@ const superRows = computed(() => {
     if (last) {
         rows.push({
             key: t('statsLastRender'),
-            value: `${last.sourceWidth}×${last.sourceHeight} → ${last.width}×${last.height} · ${last.passes} ${t('statsPassUnit')}`,
+            value: `${last.sourceWidth}×${last.sourceHeight} → ${last.width}×${last.height} · ${last.passes} ${t('statsPassUnit')}`
+                + (last.skippedPasses ? ` · ${t('statsSkippedPasses')} ${last.skippedPasses}` : ''),
         })
         rows.push({
             key: t('statsLastRenderSize'),
@@ -589,15 +616,24 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 let stopProbe: (() => void) | null = null
+let previousFocus: HTMLElement | null = null
 
 watch(() => stats.visible, (visible) => {
     if (visible) {
+        const active = document.activeElement
+        previousFocus = active instanceof HTMLElement && active !== document.body ? active : null
         refreshShaderSummary()
         pos.value = { x: 16, y: 16 }
         stopProbe = startProbe()
+        nextTick(() => panelRef.value?.focus({ preventScroll: true }))
     } else if (stopProbe) {
         stopProbe()
         stopProbe = null
+        const target = previousFocus
+        previousFocus = null
+        if (target && target.isConnected) {
+            nextTick(() => target.focus({ preventScroll: true }))
+        }
     }
 })
 
@@ -608,6 +644,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
     document.removeEventListener('keydown', onKeyDown, true)
     window.removeEventListener('pointermove', onDragMove)
+    window.removeEventListener('pointerup', onDragEnd)
+    dragging.value = false
     if (stopProbe) {
         stopProbe()
         stopProbe = null
@@ -627,6 +665,7 @@ onBeforeUnmount(() => {
     width: 480px;
     max-width: calc(100vw - 24px);
     max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
     display: flex;
     flex-direction: column;
     // 不透明：漫画页是白底，留 6% 透明度就能看见底下的分格线透过来
@@ -647,6 +686,7 @@ onBeforeUnmount(() => {
         padding: 6px 8px 6px 10px;
         border-bottom: 1px solid rgba(255, 255, 255, 0.10);
         cursor: move;
+        touch-action: none;
         background: rgba(255, 255, 255, 0.04);
 
         > .ehunter-stats-title {
@@ -664,9 +704,10 @@ onBeforeUnmount(() => {
                 background: rgba(255, 255, 255, 0.08);
                 color: #cfd8e3;
                 border: 1px solid rgba(255, 255, 255, 0.10);
-                border-radius: 3px;
-                font-size: 11px;
-                padding: 1px 7px;
+                border-radius: 4px;
+                font-size: 12px;
+                min-height: 30px;
+                padding: 2px 9px;
                 cursor: pointer;
                 font-family: inherit;
 
@@ -676,6 +717,7 @@ onBeforeUnmount(() => {
                 }
 
                 &.close {
+                    min-width: 32px;
                     font-size: 14px;
                     line-height: 1;
                     padding: 0 6px 1px;
@@ -688,6 +730,8 @@ onBeforeUnmount(() => {
         display: flex;
         flex-direction: column;
         overflow-y: auto;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
         padding: 3px 0 2px;
         // 内容超长时要能看出「下面还有」：面板是深色，默认滚动条几乎看不见
         scrollbar-width: thin;
@@ -883,6 +927,98 @@ onBeforeUnmount(() => {
     &.loaded {
         color: #e6edf3;
         background: #4a5462;
+    }
+}
+
+@media only screen and (max-width: 767px) {
+    .ehunter-stats {
+        width: calc(100vw - 16px);
+        max-width: calc(100vw - 16px);
+        max-height: calc(100dvh - 32px - var(--eh-safe-top, 0px) - var(--eh-safe-bottom, 0px));
+        font-size: 13px;
+        line-height: 1.5;
+        border-radius: 10px;
+
+        > .ehunter-stats-bar {
+            padding: 6px 6px 6px 12px;
+
+            > .ehunter-stats-title {
+                font-size: 14px;
+            }
+
+            > .ehunter-stats-actions {
+                gap: 4px;
+
+                > button {
+                    min-width: 44px;
+                    min-height: 44px;
+                    padding: 0 8px;
+                    font-size: 12px;
+                    border-radius: 8px;
+
+                    &.close {
+                        font-size: 18px;
+                        padding: 0;
+                    }
+                }
+            }
+        }
+
+        > .ehunter-stats-body > .ehunter-stats-section {
+            padding: 5px 12px 8px;
+
+            & + .ehunter-stats-section {
+                padding-top: 6px;
+            }
+
+            > .ehunter-stats-head {
+                font-size: 12px;
+                margin-bottom: 4px;
+            }
+
+            > .ehunter-stats-row {
+                gap: 10px;
+                min-height: 24px;
+
+                > .ehunter-stats-k {
+                    flex: 0 0 80px;
+                    font-size: 12px;
+                }
+
+                > .ehunter-stats-v {
+                    font-size: 13px;
+                    line-height: 1.5;
+                }
+            }
+
+            > .ehunter-stats-list > .ehunter-stats-line {
+                gap: 5px;
+                min-height: 22px;
+
+                > .ehunter-stats-tag {
+                    flex: 0 0 38px;
+                    font-size: 11px;
+                }
+
+                > .ehunter-stats-ms {
+                    flex: 0 0 54px;
+                }
+
+                > .ehunter-stats-speed {
+                    flex: 0 0 68px;
+                }
+            }
+        }
+
+        > .ehunter-stats-foot {
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 2px;
+            padding: 6px 12px 8px;
+            font-size: 11px;
+            line-height: 1.4;
+            color: #a8b3c2;
+        }
     }
 }
 </style>

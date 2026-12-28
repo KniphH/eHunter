@@ -1,5 +1,6 @@
 // get img page urls from album intro page
 import { ReqQueue } from '../../base/request/ReqQueue'
+import { TextReq } from '../../base/request/TextReq'
 import { IntroHtmlParser } from './IntroHtmlParser'
 import type { ImgPageInfo } from '../../../../core/model/model'
 
@@ -15,8 +16,17 @@ export class ImgUrlListParser {
     }
 
     async request(): Promise<Array<ImgPageInfo>> {
-        let introResultMap = await new ReqQueue([this.introUrl]).request();
-        const maxPage = new IntroHtmlParser(introResultMap.get(this.introUrl), this.introUrl).getMaxPageNumber();
+        /*
+         * 首屏 introUrl（不带 query）就是第 0 页。旧实现先请求它读分页条，
+         * 随后 _request 又把 ?p=0..N-1 全部请求一遍——?p=0 与首屏是同一页，
+         * 多一次请求、还把这页（缩略图最多的大页）整页解析两遍。
+         * 这里首屏 HTML 直接作为 ?p=0 的结果复用：
+         *   - 解析器 reqUrl 仍传 `?p=0`，_isValidIntroPage 的页码校验与旧实现一致；
+         *   - 其余 ?p=1..N-1 走 ReqQueue 滚动并发窗口。
+         */
+        const firstHtml = await new TextReq(this.introUrl).request();
+        const firstParser = new IntroHtmlParser(firstHtml, `${this.introUrl}?p=0`);
+        const maxPage = firstParser.getMaxPageNumber();
         /*
          * 至少请求一页。
          *
@@ -29,7 +39,31 @@ export class ImgUrlListParser {
          */
         this.sumOfIntroPage = Math.max(1, maxPage);
         this.introPageUrls = this._getIntroPageUrls();
-        let result = await this._request();
+
+        // ?p=0 复用首屏；其余页并发拉取后合并进同一张 map
+        const resultMap = new Map<string, string>();
+        resultMap.set(this.introPageUrls[0], firstHtml);
+        const restUrls = this.introPageUrls.slice(1);
+        if (restUrls.length > 0) {
+            const restMap = await new ReqQueue(restUrls).request();
+            restMap.forEach((html, introUrl) => {
+                resultMap.set(introUrl, html);
+            });
+        }
+
+        // 严格按 introPageUrls 的顺序解析拼接，保证页序与改动前一致
+        let result = this.introPageUrls.reduce((imgUrls, introUrl, pageIndex) => {
+            // 第 0 页复用首屏解析器（reqUrl 已是 ?p=0）；其余页按原逻辑新建
+            const parser = pageIndex === 0
+                ? firstParser
+                : new IntroHtmlParser(resultMap.get(introUrl), introUrl);
+            imgUrls = imgUrls.concat(parser.getImgUrls());
+            return imgUrls;
+        }, <Array<ImgPageInfo>>[]);
+        let index = 0;
+        result.forEach(i => {
+            i.index = index++
+        });
         return result
     }
 
@@ -40,18 +74,5 @@ export class ImgUrlListParser {
             urls.push(`${this.introUrl}?p=${i}`);
         }
         return urls;
-    }
-
-    async _request(): Promise<Array<ImgPageInfo>> {
-        let resultMap = await new ReqQueue(this.introPageUrls).request()    
-        let result = this.introPageUrls.reduce((imgUrls, introUrl) => {
-            imgUrls = imgUrls.concat(new IntroHtmlParser(resultMap.get(introUrl), introUrl).getImgUrls());
-            return imgUrls;
-        }, <Array<ImgPageInfo>>[]);
-        let index = 0;
-        result.forEach(i => {
-            i.index = index++
-        });
-        return result
     }
 }

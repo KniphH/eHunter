@@ -1,14 +1,22 @@
 <template>
-<div class="circle-icon-button" @click="$emit('click')" :class="{'big': size == 'big'}">
-    <MenuIcon v-if="iconType == 'menu'" :class="{ rotate }"/>
-    <CloseIcon v-if="iconType == 'close'" :class="{ rotate }"/>
-    <ExpandIcon v-if="iconType == 'expand'" :class="{ rotate }"/>
-    <LeftArrowIcon v-if="iconType == 'up_arrow'" class="rotate90"/>
-    <AppsIcon v-if="iconType == 'apps'"/>
-    <MoreVertIcon v-if="iconType == 'more_vert'"/>
-    <MoreIcon v-if="iconType == 'more'"/>
-    <EjectIcon v-if="iconType == 'eject'" :class="{ 'rotate180': !rotate }"/>
-</div>
+<button
+    type="button"
+    class="circle-icon-button"
+    :class="{ big: size == 'big' }"
+    :aria-label="ariaLabel || titleContent || iconType"
+    :title="titleContent"
+    @click="$emit('click')">
+    <span class="glyph" aria-hidden="true">
+        <MenuIcon v-if="iconType == 'menu'" :class="{ rotate }"/>
+        <CloseIcon v-if="iconType == 'close'" :class="{ rotate }"/>
+        <ExpandIcon v-if="iconType == 'expand'" :class="{ rotate }"/>
+        <LeftArrowIcon v-if="iconType == 'up_arrow'" class="rotate90"/>
+        <AppsIcon v-if="iconType == 'apps'"/>
+        <MoreVertIcon v-if="iconType == 'more_vert'"/>
+        <MoreIcon v-if="iconType == 'more'"/>
+        <EjectIcon v-if="iconType == 'eject'" :class="{ 'rotate180': !rotate }"/>
+    </span>
+</button>
 </template>
 
 <script setup lang="ts">
@@ -22,13 +30,15 @@ import MoreVertIcon from '../../assets/svg/more_vert.svg?component'
 import MoreIcon from '../../assets/svg/more.svg?component'
 import EjectIcon from '../../assets/svg/eject.svg?component'
 
-defineProps({
-  iconType: String, // menu/close/expand/up_arrow/apps/more_vert/more/eject
-  size: String, // normal, big
-  rotate: {
-    type: Boolean,
-    default: true,
-  },
+withDefaults(defineProps<{
+  iconType?: string // menu/close/expand/up_arrow/apps/more_vert/more/eject
+  size?: string // normal, big
+  rotate?: boolean
+  titleContent?: string
+  ariaLabel?: string
+}>(), {
+  size: 'normal',
+  rotate: true,
 })
 
 defineEmits(['click'])
@@ -39,24 +49,58 @@ defineEmits(['click'])
 @import "../../style/_variables";
 
 .circle-icon-button {
-    height: 26px;
-    width: 26px;
-    background: $top_bar_float_btn_bg;
+    /* 视觉仍是 26/36px，但点击热区固定 44×44px */
+    position: relative;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    background: transparent;
     border-radius: 50%;
     justify-content: center;
     align-items: center;
+    display: flex;
+    flex: 0 0 auto;
     cursor: pointer;
     user-select: none;
-    transition: all 0.2s;
-    &.big {
-        height: 36px;
-        width: 36px;
+    -webkit-tap-highlight-color: transparent;
+
+    &::before {
+        content: '';
+        position: absolute;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        background: $top_bar_float_btn_bg;
+        transition: background var(--eh-duration-normal, 200ms) ease;
     }
-    > svg {
+
+    .glyph {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 26px;
+        height: 26px;
+        pointer-events: none;
+    }
+
+    &.big {
+        &::before {
+            width: 36px;
+            height: 36px;
+        }
+        .glyph {
+            width: 36px;
+            height: 36px;
+        }
+    }
+
+    > .glyph > svg {
         fill: $top_bar_float_btn_icon_color;
         height: 18px;
         width: 18px;
-        transition: all 0.2s;
+        transition: fill var(--eh-duration-normal, 200ms) ease, transform var(--eh-duration-normal, 200ms) ease;
         &.rotate {
             transform: rotate(90deg);
         }
@@ -73,15 +117,21 @@ defineEmits(['click'])
             transform: rotate(-180deg);
         }
     }
+
     &:hover {
-        background: $top_bar_float_btn_hover_bg;
-        > svg {
+        &::before {
+            background: $top_bar_float_btn_hover_bg;
+        }
+        > .glyph > svg {
             fill: $top_bar_float_btn_hover_icon_color;
         }
     }
+
     &:active {
-        background: $top_bar_float_btn_active_bg;
-        > svg {
+        &::before {
+            background: $top_bar_float_btn_active_bg;
+        }
+        > .glyph > svg {
             fill: $top_bar_float_btn_active_icon_color;
         }
     }
